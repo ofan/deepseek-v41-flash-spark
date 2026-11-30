@@ -16,6 +16,13 @@ It contains runtime, engine, frontend, vision pack and authentic optional GLP-39
 [completion status](completion-report.md). Four-rank GPU qualification is pending
 for the sanitized public candidate and for any new source build.
 
+The offline publication assembler also recognizes the digest-locked staged
+`library/spark-dsf` input recorded in `sources.lock.json`. It reads a caller-supplied
+manifest and blob cache, extracts only the allowlisted `/opt/spark-dsf` assets,
+and verifies the input's frontend hash. It does not fetch from Harbor. The
+historical input remains supported at its exact manifest digest. Neither input
+changes the public distribution pin or qualifies a new image for serving.
+
 ## Included source and patches
 
 `vendor/engine/` contains the engine, frontend, vision tools and two benchmark tools
@@ -87,7 +94,7 @@ config.json
 other original checkpoint metadata
 ```
 
-Copy only the matching rank and two shards plus common metadata into `/srv/pico/model`
+Copy only the matching rank and two shards plus common metadata into `/srv/spark-dsf/model`
 on each node; verify hashes after transfer. Existing verified text ranks do not need
 rewriting for vision. `--reuse --execute` requires the original authentic conversion
 receipt and runs fresh four-rank verifiers while preserving original conversion lineage.

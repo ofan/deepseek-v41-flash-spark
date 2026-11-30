@@ -4,7 +4,7 @@ This package is not affiliated with DeepSeek. No endorsement is implied.
 
 Engine: Andy Shu (upstream engine, Copyright (c) 2026 Andy Shu) and Picom
 (Pico optimizations/fork), MIT. Source:
-https://github.com/ofan/pico-dgx-ds4
+https://github.com/ofan/spark-dsf
 Direct Pico parent: https://github.com/Picom-code/pico-dgx-ds4
 Pinned production engine: b7c3eb5b12a030725bfb0186d27065bc6e376685
 The complete engine MIT notice is preserved in licenses/ENGINE-MIT.txt.

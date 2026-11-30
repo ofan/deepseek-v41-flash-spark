@@ -13,7 +13,7 @@ approval. Stop on any failed verification; do not continue by removing a check.
 - A **rank** is one of those four workers, numbered 0, 1, 2 and 3; a **node** is its machine.
 - **QSFP** is the connector family used by the high-speed network cables.
 - A **RoCE ring** is a direct loop of network links that lets the GPUs exchange memory without an ordinary network switch.
-- **RDMA** is that direct memory transfer; **native verbs** are the low-level network operations Pico uses for it.
+- **RDMA** is that direct memory transfer; **native verbs** are the low-level network operations Spark DSF uses for it.
 - A **network interface** is a named network connection; a **device** here is its RDMA adapter name.
 - A **domain** is one of the two independent network paths used in each direction.
 - A **CIDR** value is a network address followed by the number of bits identifying its network, written as an address and a suffix such as `/30`.
@@ -109,17 +109,17 @@ and convert weights. It can use the same directory layout without being a rank.
 The following commands refuse a second clone rather than overwriting your work.
 
 ```bash
-sudo install -d -o "$(id -u)" -g "$(id -g)" /srv/pico /srv/pico/model /srv/pico/spill /srv/pico/tools
-cd /srv/pico
+sudo install -d -o "$(id -u)" -g "$(id -g)" /srv/spark-dsf /srv/spark-dsf/model /srv/spark-dsf/spill /srv/spark-dsf/tools
+cd /srv/spark-dsf
 test ! -e recipe
 git clone https://github.com/ofan/deepseek-v41-flash-spark.git recipe
-cd /srv/pico/recipe
+cd /srv/spark-dsf/recipe
 python3 -B scripts/verify-patches.py
 ```
 
-**Verify:** `git -C /srv/pico/recipe remote get-url origin` prints
+**Verify:** `git -C /srv/spark-dsf/recipe remote get-url origin` prints
 `https://github.com/ofan/deepseek-v41-flash-spark.git`; the patch checker exits zero.
-If `recipe` already exists, inspect `git -C /srv/pico/recipe status --short` and its
+If `recipe` already exists, inspect `git -C /srv/spark-dsf/recipe status --short` and its
 commit instead of cloning over it. Record one commit and use that same commit on
 the build host and all four Sparks; do not update the recipe halfway through setup.
 
@@ -144,15 +144,15 @@ ibv_devinfo
 links must show `ACTIVE` / `LINK_UP`. Stop if any mapping is unknown. The firmware
 version is shown by `ibv_devinfo` as `fw_ver`.
 
-On each node, create `/srv/pico/ports.env` from this template and replace every
+On each node, create `/srv/spark-dsf/ports.env` from this template and replace every
 `REPLACE_...` value with the approved **local** input. `IF` is an interface name,
 `CIDR` its address/prefix, `PEER` the neighbor's address. This file is local data,
 not a file to commit to this public repository.
 
 ```bash
 set -euo pipefail
-test ! -e /srv/pico/ports.env
-cat > /srv/pico/ports.env <<'PORTS'
+test ! -e /srv/spark-dsf/ports.env
+cat > /srv/spark-dsf/ports.env <<'PORTS'
 NEXT_IF0=REPLACE_NEXT_IF0
 NEXT_CIDR0=REPLACE_NEXT_CIDR0
 NEXT_PEER0=REPLACE_NEXT_PEER0
@@ -166,7 +166,7 @@ PREV_IF1=REPLACE_PREV_IF1
 PREV_CIDR1=REPLACE_PREV_CIDR1
 PREV_PEER1=REPLACE_PREV_PEER1
 PORTS
-nano /srv/pico/ports.env
+nano /srv/spark-dsf/ports.env
 ```
 
 If `nano` is absent, use your editor or have your automation write this exact schema.
@@ -178,10 +178,10 @@ persist this same plan. Do not change the management interface or global network
 
 ```bash
 set -euo pipefail
-if grep -n 'REPLACE_' /srv/pico/ports.env; then
+if grep -n 'REPLACE_' /srv/spark-dsf/ports.env; then
   echo 'STOP: fill every local port input first' >&2; exit 1
 fi
-. /srv/pico/ports.env
+. /srv/spark-dsf/ports.env
 for direction in NEXT PREV; do
   for domain in 0 1; do
     ifkey="${direction}_IF${domain}"; cidrkey="${direction}_CIDR${domain}"
@@ -199,7 +199,7 @@ check every link on each node:
 
 ```bash
 set -euo pipefail
-. /srv/pico/ports.env
+. /srv/spark-dsf/ports.env
 for direction in NEXT PREV; do
   for domain in 0 1; do
     ifkey="${direction}_IF${domain}"; peerkey="${direction}_PEER${domain}"
@@ -250,7 +250,7 @@ sudo apt-get install -y build-essential cmake libibverbs-dev pkg-config libssl-d
 cmake --version
 g++ --version
 cargo --version
-cd /srv/pico/recipe
+cd /srv/spark-dsf/recipe
 bash scripts/fetch-sources.sh
 bash scripts/build-engine.sh
 ```
@@ -258,7 +258,7 @@ bash scripts/build-engine.sh
 **Verify:** the version commands meet the requirements above. `fetch-sources.sh`
 prints `Staged engine/frontend from pinned vendored source; no network fetch.`
 The build prints `Source build complete.` followed by its qualification caveat;
-`test -s /srv/pico/recipe/work/compiled/source-build.json` must exit zero.
+`test -s /srv/spark-dsf/recipe/work/compiled/source-build.json` must exit zero.
 The build stages engine source included in this repository; it does not fetch a
 separate private fork. If `work/source` already exists, verify it rather than
 running the first-time staging command again:
@@ -272,10 +272,10 @@ commands, documents or the repository. HLE (Humanity's Last Exam) is an optional
 **not required for serving**.
 
 ```bash
-cd /srv/pico/recipe
+cd /srv/spark-dsf/recipe
 python3 -m venv work/download-env
 work/download-env/bin/python -m pip install huggingface_hub
-df -B1 /srv/pico/recipe
+df -B1 /srv/spark-dsf/recipe
 work/download-env/bin/hf download deepseek-ai/DeepSeek-V4.1-Flash-1017 \
   --revision 1bae0e1088993b9b82de08f59de5be5a34e42170 --dry-run
 # Review the download size and disk budget before the real download.
@@ -292,7 +292,7 @@ python3 -B scripts/convert-assets.py --checkpoint work/checkpoint \
 Then run:
 
 ```bash
-cd /srv/pico/recipe
+cd /srv/spark-dsf/recipe
 python3 - <<'CHECK'
 import json
 from pathlib import Path
@@ -321,10 +321,10 @@ space; do not equate the model's memory size with its disk size.
 
 ```bash
 set -euo pipefail
-cd /srv/pico/recipe
-test ! -e /srv/pico/fleet.conf
-cp examples/fleet.conf.example /srv/pico/fleet.conf
-nano /srv/pico/fleet.conf
+cd /srv/spark-dsf/recipe
+test ! -e /srv/spark-dsf/fleet.conf
+cp examples/fleet.conf.example /srv/spark-dsf/fleet.conf
+nano /srv/spark-dsf/fleet.conf
 ```
 
 The fleet file is the shared list of network and file locations. Replace **every**
@@ -352,7 +352,7 @@ the internet. This recipe does not flush firewalls or configure an ordinary swit
 Step 7 is the authoritative parser/address/communication check, not this text check.
 
 ```bash
-if grep -nE '^[^#]*REPLACE_' /srv/pico/fleet.conf; then
+if grep -nE '^[^#]*REPLACE_' /srv/spark-dsf/fleet.conf; then
   echo 'STOP: fill every fleet field first' >&2; exit 1
 fi
 echo 'PASS: fleet fields filled'
@@ -361,13 +361,13 @@ echo 'PASS: fleet fields filled'
 ### Deployment list and checksums
 
 Create a private local list with exactly four lines: each is the SSH destination
-for rank 0, 1, 2, 3 in order. Store it as `/srv/pico/nodes.txt`. Do not commit it.
+for rank 0, 1, 2, 3 in order. Store it as `/srv/spark-dsf/nodes.txt`. Do not commit it.
 The following copy loop uses it without guessing a machine's rank.
 
 ```bash
 set -euo pipefail
-nano /srv/pico/nodes.txt
-cd /srv/pico/recipe
+nano /srv/spark-dsf/nodes.txt
+cd /srv/spark-dsf/recipe
 mkdir -p work/deploy
 python3 - <<'LISTS'
 import json
@@ -388,8 +388,8 @@ for rank in range(4):
 LISTS
 python3 - <<'DESTINATIONS'
 from pathlib import Path
-nodes = Path('/srv/pico/nodes.txt').read_text().splitlines()
-fleet = dict(line.split('=', 1) for line in Path('/srv/pico/fleet.conf').read_text().splitlines()
+nodes = Path('/srv/spark-dsf/nodes.txt').read_text().splitlines()
+fleet = dict(line.split('=', 1) for line in Path('/srv/spark-dsf/fleet.conf').read_text().splitlines()
              if line and not line.startswith('#'))
 assert len(nodes) == 4 and len(set(nodes)) == 4
 assert all(nodes[n] == fleet[f'RANK{n}_SSH'] for n in range(4)), 'Copy list must match fleet ranks'
@@ -397,25 +397,25 @@ assert len({fleet[f'RANK{n}_HOSTNAME'] for n in range(4)}) == 4
 assert all(n and not any(c.isspace() for c in n) and not n.startswith('-') and 'REPLACE_' not in n for n in nodes)
 print('PASS: four distinct destinations match the fleet rank order')
 DESTINATIONS
-mapfile -t NODES < /srv/pico/nodes.txt
+mapfile -t NODES < /srv/spark-dsf/nodes.txt
 test "${#NODES[@]}" -eq 4
 for RANK in 0 1 2 3; do
   NODE=${NODES[$RANK]}
   test -n "$NODE" && test "${NODE#-}" = "$NODE" && test "${NODE#*REPLACE_}" = "$NODE"
-  ssh "$NODE" 'test -d /srv/pico/model && test -d /srv/pico/tools'
-  test "$(ssh "$NODE" git -C /srv/pico/recipe rev-parse HEAD)" = "$(git rev-parse HEAD)"
+  ssh "$NODE" 'test -d /srv/spark-dsf/model && test -d /srv/spark-dsf/tools'
+  test "$(ssh "$NODE" git -C /srv/spark-dsf/recipe rev-parse HEAD)" = "$(git rev-parse HEAD)"
   # Check capacity before copying; IMAGE will be pulled separately in step 6.
   BYTES=$(cat "work/deploy/rank${RANK}.bytes")
   ssh "$NODE" python3 - "$BYTES" <<'CAPACITY'
 import shutil, sys
-assert shutil.disk_usage('/srv/pico/model').free >= int(sys.argv[1]) + 192 * 2**30
+assert shutil.disk_usage('/srv/spark-dsf/model').free >= int(sys.argv[1]) + 192 * 2**30
 print('PASS: model staging capacity')
 CAPACITY
-  rsync -a --partial --files-from="work/deploy/rank${RANK}.files" bundle/model/ "$NODE:/srv/pico/model/"
-  rsync -a "work/deploy/rank${RANK}.sha256" "$NODE:/srv/pico/model/SHA256SUMS"
-  rsync -a work/compiled/engine/comm/ring_test "$NODE:/srv/pico/tools/ring_test"
-  rsync -a /srv/pico/fleet.conf "$NODE:/srv/pico/fleet.conf"
-  ssh "$NODE" 'cd /srv/pico/model && sha256sum -c SHA256SUMS'
+  rsync -a --partial --files-from="work/deploy/rank${RANK}.files" bundle/model/ "$NODE:/srv/spark-dsf/model/"
+  rsync -a "work/deploy/rank${RANK}.sha256" "$NODE:/srv/spark-dsf/model/SHA256SUMS"
+  rsync -a work/compiled/engine/comm/ring_test "$NODE:/srv/spark-dsf/tools/ring_test"
+  rsync -a /srv/spark-dsf/fleet.conf "$NODE:/srv/spark-dsf/fleet.conf"
+  ssh "$NODE" 'cd /srv/spark-dsf/model && sha256sum -c SHA256SUMS'
 done
 ```
 
@@ -432,7 +432,7 @@ for resumption; do not interpret its partial file as verified. Rerun the checksu
 set -euo pipefail
 IMAGE=ghcr.io/ofan/deepseek-v41-flash-spark-public:2026.11.11-native-vision-sanitized-candidate-r4@sha256:bc042a4b33f56d8cbfcfac6f642f3ecf1f59c42ee7a9c26fed81fdfbae3bc979
 docker pull --platform linux/arm64 "$IMAGE"
-printf '%s\n' "$IMAGE" > /srv/pico/image.ref
+printf '%s\n' "$IMAGE" > /srv/spark-dsf/image.ref
 docker image inspect "$IMAGE" --format '{{.Architecture}} {{json .RepoDigests}}'
 docker run --rm --gpus all --entrypoint nvidia-smi "$IMAGE" --query-gpu=name --format=csv,noheader
 ```
@@ -452,7 +452,7 @@ their existing use as part of the 160 GiB budget instead of deleting them.
 python3 - <<'SPACE'
 import shutil
 from pathlib import Path
-model, spill = Path('/srv/pico/model'), Path('/srv/pico/spill')
+model, spill = Path('/srv/spark-dsf/model'), Path('/srv/spark-dsf/spill')
 assert model.stat().st_dev == spill.stat().st_dev, 'Different disks: calculate both budgets separately; stop here'
 assert not any(spill.iterdir()), 'Existing sessions: preserve them and review remaining spill budget; stop here'
 free = shutil.disk_usage(spill).free
@@ -460,7 +460,7 @@ assert free >= 192 * 2**30, 'Need 160 GiB session reserve plus 32 GiB guard afte
 print('PASS: at least 192 GiB free after model and runtime staging')
 SPACE
 docker info --format '{{.DockerRootDir}}'
-docker image inspect "$(cat /srv/pico/image.ref)" --format '{{.Size}}'
+docker image inspect "$(cat /srv/spark-dsf/image.ref)" --format '{{.Size}}'
 ```
 
 **Verify:** the script prints the PASS line. The last two commands identify Docker's
@@ -482,7 +482,7 @@ python3 - <<'RANK'
 from pathlib import Path
 import socket
 items = {}
-for line in Path('/srv/pico/fleet.conf').read_text().splitlines():
+for line in Path('/srv/spark-dsf/fleet.conf').read_text().splitlines():
     line = line.split('#', 1)[0].strip()
     if line:
         key, value = line.split('=', 1)
@@ -490,42 +490,67 @@ for line in Path('/srv/pico/fleet.conf').read_text().splitlines():
         items[key] = value
 matches = [n for n in range(4) if items[f'RANK{n}_HOSTNAME'] == socket.gethostname()]
 assert len(matches) == 1, 'Need exactly one hostname match; do not guess rank'
-Path('/srv/pico/rank').write_text(str(matches[0]) + '\n')
+Path('/srv/spark-dsf/rank').write_text(str(matches[0]) + '\n')
 print(f'PASS: this node is rank {matches[0]}')
 RANK
 set -o pipefail
-RANK=$(cat /srv/pico/rank)
-IMAGE=$(cat /srv/pico/image.ref)
-if docker container inspect pico-ring-check >/dev/null 2>&1; then
-  echo 'STOP: inspect existing pico-ring-check before repeating a test' >&2; exit 1
+RANK=$(cat /srv/spark-dsf/rank)
+IMAGE=$(cat /srv/spark-dsf/image.ref)
+if docker container inspect spark-dsf-ring-check >/dev/null 2>&1; then
+  echo 'STOP: inspect existing spark-dsf-ring-check before repeating a test' >&2; exit 1
 fi
-timeout 300 docker run --rm --name pico-ring-check --network host --gpus all \
+timeout 300 docker run --rm --name spark-dsf-ring-check --network host --gpus all \
   --device /dev/infiniband --ulimit memlock=-1:-1 --cap-add IPC_LOCK \
-  --mount type=bind,src=/srv/pico/fleet.conf,dst=/etc/pico/fleet.conf,readonly \
-  --mount type=bind,src=/srv/pico/tools/ring_test,dst=/opt/check/ring_test,readonly \
+  --mount type=bind,src=/srv/spark-dsf/fleet.conf,dst=/etc/pico/fleet.conf,readonly \
+  --mount type=bind,src=/srv/spark-dsf/tools/ring_test,dst=/opt/check/ring_test,readonly \
   --entrypoint /opt/check/ring_test "$IMAGE" \
-  --fleet /etc/pico/fleet.conf --rank "$RANK" correct | tee /srv/pico/ring-test.log
-grep -E "rank ${RANK}: passed;" /srv/pico/ring-test.log
+  --fleet /etc/pico/fleet.conf --rank "$RANK" correct | tee /srv/spark-dsf/ring-test.log
+grep -E "rank ${RANK}: passed;" /srv/spark-dsf/ring-test.log
 ```
 
 **Verify:** each test exits zero and its final summary contains `rank N: passed;`.
 `correct` is an existing communication correctness test, not a speed or full-model
-qualification. If a timeout leaves the check container, run `docker inspect pico-ring-check`
-and `docker stop --time 10 pico-ring-check` on that node before retrying. Its
+qualification. If a timeout leaves the check container, run `docker inspect spark-dsf-ring-check`
+and `docker stop --time 10 spark-dsf-ring-check` on that node before retrying. Its
 `--rm` flag removes it when stopped; never bulk-delete containers.
 An RDMA registration error on the recorded kernel needed `kho=off` (a kernel boot
 option); seek your vendor's kernel guidance, do not change boot options automatically.
 
 ## 8. Start and use the stack
 
-Continue with [README guided step 4](../README.md#4-start-all-four-ranks).
-Its launch, health, text, image, stop and rollback commands are the serving contract.
+Use the launch command below for the `/srv/spark-dsf` layout. The unchanged
+README quickstart uses different host paths and container names. If following its
+health, text, image, stop or rollback examples after this setup, use
+`/srv/spark-dsf` for host paths and `spark-dsf` for the container name. Keep the
+container-side mount destinations unchanged for the published image.
 Keep **GLP-39 ON by default, alpha 0.75, layers 1–39**: explicitly pass
 `--steering glp39` on every rank. Explicit `--steering off` on every rank is the
 opt-out. The immutable published image predates the default change; its embedded
 launcher omits steering unless the flag is given. New source builds default ON.
 
-**Verify on every node:** `docker inspect pico --format '{{.State.Running}} {{.RestartCount}} {{.State.OOMKilled}}'`
+On each node, only after the ring and asset checks pass:
+
+```bash
+set -euo pipefail
+IMAGE=$(cat /srv/spark-dsf/image.ref)
+RANK=$(cat /srv/spark-dsf/rank)
+case "$RANK" in 0|1|2|3) ;; *) echo 'STOP: invalid rank' >&2; exit 1;; esac
+test -s /srv/spark-dsf/model/SHA256SUMS
+for NAME in spark-dsf pico; do
+  if docker container inspect "$NAME" >/dev/null 2>&1; then
+    echo "STOP: inspect existing $NAME before launching" >&2; exit 1
+  fi
+done
+docker run -d --name spark-dsf --network host --gpus all \
+  --device /dev/infiniband --ulimit memlock=-1:-1 --cap-add IPC_LOCK \
+  --mount type=bind,src=/srv/spark-dsf/model,dst=/opt/package/model,readonly \
+  --mount type=bind,src=/srv/spark-dsf/fleet.conf,dst=/etc/pico/fleet.conf,readonly \
+  --mount type=bind,src=/srv/spark-dsf/spill,dst=/var/lib/pico \
+  --tmpfs /run/pico:rw,nosuid,nodev,size=64m \
+  "$IMAGE" --rank "$RANK" --fleet /etc/pico/fleet.conf --steering glp39
+```
+
+**Verify on every node:** `docker inspect spark-dsf --format '{{.State.Running}} {{.RestartCount}} {{.State.OOMKilled}}'`
 must print `true 0 false`. On rank 0, `curl --fail http://127.0.0.1:8888/health`
 must print `ok`; then run the README's real text and image checks. Do not treat
 container status alone as serving proof.
@@ -546,10 +571,10 @@ source launcher as a read-only mount. First, in your local clone, copy it to the
 same generic path on **each of the four machines**:
 
 ```bash
-sudo install -d -m 0755 /srv/pico/recipe
-sudo install -m 0644 scripts/entrypoint.py /srv/pico/recipe/entrypoint.py
-python3 -B /srv/pico/recipe/entrypoint.py --help | grep -- '--max-output-tokens'
-sha256sum /srv/pico/recipe/entrypoint.py
+sudo install -d -m 0755 /srv/spark-dsf/recipe
+sudo install -m 0644 scripts/entrypoint.py /srv/spark-dsf/recipe/entrypoint.py
+python3 -B /srv/spark-dsf/recipe/entrypoint.py --help | grep -- '--max-output-tokens'
+sha256sum /srv/spark-dsf/recipe/entrypoint.py
 ```
 
 **Verify:** help lists `--max-output-tokens`; the SHA-256 is identical on all four
@@ -557,11 +582,11 @@ machines. On a running stack, schedule and drain work before using the documente
 stop/start sequence. Do not replace a live launcher's file or stop active sessions
 without that window. Never remove the saved-session directory.
 
-When starting each rank with the existing README command, add these arguments
-**before** `"$IMAGE"`:
+When using the source launcher, change the launch command's `--tmpfs` destination
+from `/run/pico` to `/run/spark-dsf` and add these arguments **before** `"$IMAGE"`:
 
 ```bash
---mount type=bind,src=/srv/pico/recipe/entrypoint.py,dst=/opt/recipe/entrypoint.py,readonly
+--mount type=bind,src=/srv/spark-dsf/recipe/entrypoint.py,dst=/opt/recipe/entrypoint.py,readonly
 --entrypoint python3
 ```
 
@@ -574,7 +599,7 @@ Then replace that command's arguments **starting with** `"$IMAGE"` with:
 **Verify on rank 0:**
 
 ```bash
-docker top pico -eo args | grep '[d]sfront serve' | grep -- '--max-tokens 262144'
+docker top spark-dsf -eo args | grep '[d]sfront serve' | grep -- '--max-tokens 262144'
 curl --fail --max-time 10 http://127.0.0.1:8888/health
 ```
 
@@ -583,7 +608,7 @@ Success is one frontend command containing `--max-tokens 262144`, followed by
 check is **not** a GPU qualification or a completed long-output test. No changed
 image digest or new performance/quality result is claimed. To roll back at the
 next drained stop/start, remove the mount and entrypoint override and use the
-original README image command; the immutable image is unchanged.
+launch command above; the immutable image is unchanged.
 
 ## Optional tuning — not required commands for first launch
 
@@ -603,7 +628,7 @@ original README image command; the immutable image is unchanged.
 - **Fabric packet handling:** recorded interface-scoped `arp_ignore / arp_announce /
   rp_filter` values were **1 / 2 / 2**. These control address replies and source-path
   validation. Do not set them globally without an approved network plan.
-- Pico uses its own RDMA operations, not **NCCL** (NVIDIA's collective communication
+- Spark DSF uses its own RDMA operations, not **NCCL** (NVIDIA's collective communication
   library). Settings for switched network congestion control are not a substitute
   for direct-link validation. No specific TCP buffer sizes are established here.
 
@@ -617,7 +642,8 @@ format: **0.904 GiB** counts only BF16 tower weights, not all runtime memory.
 The historical six-fixture check passed **88/88 OFF and 88/88 GLP-39**; it does not
 qualify a new runtime. Image-bearing conversations are re-encoded, not restored
 from a saved image-prefix cache. A cache is previously computed work reused later.
-Keep `/srv/pico/spill` intact when stopping or rolling back.
+Do not mix host mounts from the two layouts. Keep `/srv/spark-dsf/spill` intact
+when stopping or rolling back.
 
 ## Evidence sources and limits
 

@@ -44,7 +44,7 @@ def command_plan(rank, fleet, listen, spill, vision=True, max_output_tokens=DEFA
     if rank not in range(4):
         raise ValueError('Rank must be 0..3')
     max_output_tokens=output_budget(max_output_tokens)
-    socket='/run/pico/engine.sock'
+    socket='/run/spark-dsf/engine.sock'
     model='/opt/package/model'
     engine=['/opt/package/bin/dsgb10_rank','--fleet',fleet,'--rank',str(rank),
             '--mode','serve','--socket',socket,'--weights',f'{model}/rank{rank}.dsw',
@@ -124,7 +124,7 @@ def main():
         check('/opt/package/vectors/glp39.gguf',profile.get('glp39_sha256'))
     if not Path(a.fleet).is_file():
         p.error('A site-specific fleet file must be supplied')
-    Path('/run/pico').mkdir(parents=True,exist_ok=True)
+    Path('/run/spark-dsf').mkdir(parents=True,exist_ok=True)
     Path(a.spill).mkdir(parents=True,exist_ok=True)
     env=steering_environment(os.environ,a.steering)
     env.update(VISION_SDPA_OPT_IN='0',VISION_PRELOAD='1')

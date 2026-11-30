@@ -24,15 +24,17 @@ SUPPLEMENTAL_PACKAGES={'torchgen','yaml','_yaml','packaging','cuda','triton','se
 META = {'torch','numpy','pillow','safetensors','sympy','mpmath','filelock',
         'networkx','jinja2','markupsafe','fsspec','typing_extensions','typing_inspection'}
 SUPPLEMENTAL_META={'pyyaml','packaging','triton','setuptools','cuda_bindings','cuda_pathfinder','cuda_toolkit'}
-APP = {'opt/pico/dsfront':'opt/package/bin/dsfront',
-       'opt/pico/vision-tools/vision_encoder.py':'opt/package/vision/vision_encoder.py',
-       'opt/pico/vision-tools/image_io.py':'opt/package/vision/image_io.py',
-       'opt/pico/vision/inference/vision.py':'opt/package/vision/inference/vision.py',
-       'opt/pico/vision/inference/image_processor.py':'opt/package/vision/inference/image_processor.py',
-       'opt/pico/vision/inference/config.json':'opt/package/vision/inference/config.json',
-       'opt/pico/vision/model.safetensors.index.json':'opt/package/vision/model.safetensors.index.json',
-       'opt/pico/vision/vision.safetensors':'opt/package/vision/vision.safetensors',
-       'opt/pico/LICENSE':'opt/package/notices/engine-LICENSE'}
+APP_FILES = {'dsfront':'opt/package/bin/dsfront',
+       'vision-tools/vision_encoder.py':'opt/package/vision/vision_encoder.py',
+       'vision-tools/image_io.py':'opt/package/vision/image_io.py',
+       'vision/inference/vision.py':'opt/package/vision/inference/vision.py',
+       'vision/inference/image_processor.py':'opt/package/vision/inference/image_processor.py',
+       'vision/inference/config.json':'opt/package/vision/inference/config.json',
+       'vision/model.safetensors.index.json':'opt/package/vision/model.safetensors.index.json',
+       'vision/vision.safetensors':'opt/package/vision/vision.safetensors',
+       'LICENSE':'opt/package/notices/engine-LICENSE'}
+APP = {f'opt/spark-dsf/{path}': dest for path, dest in APP_FILES.items()}
+LEGACY_APP = {f'opt/pico/{path}': dest for path, dest in APP_FILES.items()}
 SOURCE = 'sha256:edb2bd48c5c146bd33c588bc8fcd0c79d3c3daf9b9084b69c6106ae345fd5fc9'
 STAMP = '2026-11-11T00:00:00Z'
 
@@ -46,9 +48,9 @@ def name_safe(name):
         raise ValueError('Unsafe archive member name')
     return str(PurePosixPath(name))
 
-def selected(name, supplemental=False):
+def selected(name, supplemental=False, *, app=APP):
     """Allowlist runtime dependencies; do not copy inherited application/config trees."""
-    if name in APP:
+    if name in app:
         return True
     p=PurePosixPath(name)
     if any(s in {'__pycache__','test','tests','benchmarks','examples','include','cmake'} for s in p.parts):
@@ -75,7 +77,7 @@ def metadata(m):
     return {'mode':m.mode & 0o777,'kind':'file' if m.isfile() else 'symlink' if m.issym() else 'hardlink' if m.islnk() else 'directory',
             'link':m.linkname,'size':m.size}
 
-def stage(manifest, cache, output):
+def stage(manifest, cache, output, *, app=APP):
     # All regular-file contents live under numeric names, never archive-supplied paths.
     spool=output/'spool';spool.mkdir(exist_ok=True)
     state={}; dropped=0; seq=0; verified=set()
@@ -100,7 +102,7 @@ def stage(manifest, cache, output):
                     for n in list(state):
                         if n==target or n.startswith(target+'/'):state.pop(n,None)
                     continue
-                if not selected(name):dropped+=1;continue
+                if not selected(name, app=app):dropped+=1;continue
                 if not (m.isfile() or m.isdir() or m.issym() or m.islnk()):
                     raise ValueError('Special runtime member refused')
                 # Replacing a non-directory also hides prior descendants.
@@ -129,7 +131,7 @@ def stage(manifest, cache, output):
         for parent in PurePosixPath(n).parents:
             if str(parent) in state and state[str(parent)]['kind']!='directory':
                 raise ValueError('Runtime file beneath a non-directory')
-    mapped={APP.get(n,n):r for n,r in state.items()}
+    mapped={app.get(n,n):r for n,r in state.items()}
     return mapped,{'verified_source_unique_layers':len(verified),'source_layer_occurrences':len(manifest['layers']),'discarded_source_members':dropped}
 
 def add_bytes(state, output, name, data, mode=0o644):
@@ -139,9 +141,10 @@ def add_bytes(state, output, name, data, mode=0o644):
 def add_file(state,name,path,mode=0o644):
     state[name]={'kind':'file','mode':mode,'link':'','size':path.stat().st_size,'payload':str(path),'sha256':digest(path)[7:]}
 
-def configure(state, output, recipe, engine, notice, vector=None):
+def configure(state, output, recipe, engine, notice, vector=None, *, frontend=None):
     lock=json.loads((recipe/'sources.lock.json').read_text())
-    if digest(Path(state['opt/package/bin/dsfront']['payload']))[7:]!=lock['frontend_binary_sha256']:
+    frontend = frontend or {'frontend_sha256': lock['frontend_binary_sha256'], 'frontend_commit': lock['frontend_commit']}
+    if digest(Path(state['opt/package/bin/dsfront']['payload']))[7:]!=frontend['frontend_sha256']:
         raise ValueError('Frontend differs from qualified binary')
     if state['opt/package/vision/vision.safetensors']['sha256']!=lock['vision_pack_sha256']:
         raise ValueError('Vision pack differs from qualified asset')
@@ -156,7 +159,8 @@ def configure(state, output, recipe, engine, notice, vector=None):
         if p.is_file():add_file(state,'opt/recipe/licenses/'+p.relative_to(recipe/'licenses').as_posix(),p)
     vision={n[len('opt/package/vision/'):]:r['sha256'] for n,r in state.items() if n.startswith('opt/package/vision/') and r['kind']=='file'}
     profile={k:lock[k] for k in ('engine_commit','frontend_commit','model_repository','model_revision')}
-    profile.update(engine_sha256=digest(engine)[7:],frontend_sha256=lock['frontend_binary_sha256'],
+    profile.update(engine_sha256=digest(engine)[7:], frontend_sha256=frontend['frontend_sha256'],
+                   frontend_commit=frontend['frontend_commit'],
                    vision_files_sha256=vision,vision_pack_sha256=lock['vision_pack_sha256'],steering_default='glp39',glp39_sha256=lock['optional_glp39_sha256'],
                    qualification='new source rebuild; GPU serving acceptance not rerun')
     add_bytes(state,output,'opt/package/profile.json',(json.dumps(profile,indent=2)+'\n').encode())
@@ -166,7 +170,7 @@ def configure(state, output, recipe, engine, notice, vector=None):
     for n,t in {'usr/bin/python3':'python3.12','bin':'usr/bin','sbin':'usr/sbin','lib':'usr/lib','lib64':'usr/lib',
                 'usr/local/cuda':'cuda-13.0','usr/local/cuda-13.0/lib64':'targets/sbsa-linux/lib'}.items():
         state[n]={'kind':'symlink','mode':0o777,'size':0,'link':t}
-    for n in ['tmp','run','run/pico','var/lib/pico','opt/package/model','opt/package/vectors']:
+    for n in ['tmp','run','run/spark-dsf','var/lib/pico','opt/package/model','opt/package/vectors']:
         state[n]={'kind':'directory','mode':0o1777 if n=='tmp' else 0o755,'size':0,'link':''}
     return profile
 
@@ -197,7 +201,7 @@ def write_oci(state,output,receipt,tag):
          'LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/cuda/lib64:/usr/lib/aarch64-linux-gnu']
     config={'created':STAMP,'architecture':'arm64','os':'linux','config':{'User':'0:0','Env':env,
              'Entrypoint':['/usr/bin/python3','/opt/recipe/entrypoint.py'],'WorkingDir':'/opt/package',
-             'ExposedPorts':{'8888/tcp':{}},'Labels':{'org.opencontainers.image.title':'Pico native vision runtime candidate',
+             'ExposedPorts':{'8888/tcp':{}},'Labels':{'org.opencontainers.image.title':'Spark DSF native vision runtime candidate',
              'org.opencontainers.image.source':'https://github.com/ofan/deepseek-v41-flash-spark',
              'org.opencontainers.image.description':'Sanitized source-rebuilt runtime; external text assets; GLP-39 ON by default, alpha 0.75, layers 1-39'}},
              'rootfs':{'type':'layers','diff_ids':[diff]},'history':[{'created':STAMP,'created_by':'Explicit runtime allowlist and generic-path engine rebuild'}]}
@@ -219,12 +223,20 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     for arg in ('manifest','cache','output','recipe','engine','engine-notice'):p.add_argument('--'+arg,type=Path,required=True)
     p.add_argument('--tag',required=True);p.add_argument('--vector',type=Path);a=p.parse_args()
-    if digest(a.manifest)!=SOURCE:raise ValueError('Unexpected source manifest')
+    source = digest(a.manifest)
+    lock = json.loads((a.recipe/'sources.lock.json').read_text())
+    staged = lock['staged_assembly_input']
+    if source == staged['manifest_digest']:
+        app, frontend = APP, staged
+    elif source == SOURCE and source == lock['production_manifest_digest']:
+        app, frontend = LEGACY_APP, None
+    else:
+        raise ValueError('Unexpected source manifest')
     a.output.mkdir(parents=True,exist_ok=False)
-    state,receipt=stage(json.loads(a.manifest.read_bytes()),a.cache,a.output)
-    configure(state,a.output,a.recipe,a.engine,a.engine_notice,a.vector)
+    state,receipt=stage(json.loads(a.manifest.read_bytes()),a.cache,a.output,app=app)
+    configure(state,a.output,a.recipe,a.engine,a.engine_notice,a.vector,frontend=frontend)
     (a.output/'state.json').write_text(json.dumps(state))
-    receipt.update(source_manifest_digest=SOURCE,engine_sha256=digest(a.engine),new_engine_qualification_required=True,
+    receipt.update(source_manifest_digest=source,engine_sha256=digest(a.engine),new_engine_qualification_required=True,
                    visibility_changed=False,production_touched=False,source_inherited_layers=0)
     write_oci(state,a.output,receipt,a.tag)
 if __name__=='__main__':main()

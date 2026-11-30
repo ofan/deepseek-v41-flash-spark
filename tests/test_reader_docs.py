@@ -29,7 +29,7 @@ def snippet(name, tag):
 
 def run_example(source, root):
     # Only stdlib/file examples are executed; route their fixed user paths to fixtures.
-    return subprocess.run([sys.executable, '-B', '-c', source.replace('/srv/pico', str(root))],
+    return subprocess.run([sys.executable, '-B', '-c', source.replace('/srv/spark-dsf', str(root)).replace('/srv/pico', str(root))],
                           cwd=root, text=True, capture_output=True)
 
 
@@ -85,9 +85,9 @@ class ReaderDocsTests(unittest.TestCase):
 
     def test_inputs_and_startup_are_explicit(self):
         setup = read('docs/setup-spark.md')
-        for value in ('must stop if any value is unknown', '/srv/pico/ports.env', '/srv/pico/nodes.txt',
+        for value in ('must stop if any value is unknown', '/srv/spark-dsf/ports.env', '/srv/spark-dsf/nodes.txt',
                       'four distinct destinations match', "grep -nE '^[^#]*REPLACE_'", 'sha256sum -c SHA256SUMS',
-                      '192 * 2**30', 'pico-ring-check', '--rank "$RANK" correct', 'rank ${RANK}: passed;'):
+                      '192 * 2**30', 'spark-dsf-ring-check', '--rank "$RANK" correct', 'rank ${RANK}: passed;'):
             self.assertIn(value, setup)
         text = read('README.md')
         for value in ('ON by default, alpha 0.75, layers 1–39', '--steering glp39',

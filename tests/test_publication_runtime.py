@@ -18,10 +18,15 @@ pack=load('assemble-runtime.py');audit=load('audit-runtime.py');bundle=load('pre
 
 class PublicationTests(unittest.TestCase):
     def test_only_curated_app_members_survive(self):
-        for p in ('opt/pico/profile.json','opt/pico/entrypoint.py','opt/spark-ds41f/candidate/vllm/scripts/serve.sh','root/.cache/pip/data','home/operator/trial','tmp/data','usr/local/lib/python3.12/dist-packages/vllm/model.py'):
-            self.assertFalse(pack.selected(p),p)
-        self.assertTrue(pack.selected('opt/pico/dsfront'))
-        self.assertTrue(pack.selected('opt/pico/vision/vision.safetensors'))
+        for prefix, app in [('opt/spark-dsf', pack.APP), ('opt/pico', pack.LEGACY_APP)]:
+            for leaf in ('profile.json','entrypoint.py','dsgb10_rank'):
+                self.assertFalse(pack.selected(f'{prefix}/{leaf}', app=app))
+            self.assertTrue(pack.selected(f'{prefix}/dsfront', app=app))
+            self.assertTrue(pack.selected(f'{prefix}/vision/vision.safetensors', app=app))
+        self.assertFalse(pack.selected('opt/pico/dsfront'))
+        self.assertFalse(pack.selected('opt/spark-dsf/dsfront', app=pack.LEGACY_APP))
+        for path in ('opt/spark-ds41f/candidate/vllm/scripts/serve.sh','root/.cache/pip/data','home/operator/trial','tmp/data','usr/local/lib/python3.12/dist-packages/vllm/model.py'):
+            self.assertFalse(pack.selected(path),path)
     def test_remove_caches_tests_and_static_dev_files(self):
         for p in ('usr/lib/python3.12/test/test.py','usr/lib/python3.12/__pycache__/a.pyc',pack.PACKAGE+'torch/include/a.h',pack.PACKAGE+'torch/test/a.py',pack.PACKAGE+'torch/direct_url.json','usr/local/cuda-13.0/targets/sbsa-linux/lib/lib.a'):
             self.assertFalse(pack.selected(p),p)
