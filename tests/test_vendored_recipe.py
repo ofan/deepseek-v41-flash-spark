@@ -17,6 +17,14 @@ source=load('source_tree.py');replay=load('verify-patches.py');scrub=load('check
 class VendoredRecipeTests(unittest.TestCase):
     def test_complete_source_inventory(self):
         self.assertEqual(source.verify_source(ROOT/'vendor/engine'),json.loads((ROOT/'sources.lock.json').read_text())['engine_commit'])
+    def test_vendored_lineage_matches_the_locked_repository(self):
+        lock=json.loads((ROOT/'sources.lock.json').read_text())
+        engine=json.loads((ROOT/'vendor/engine/SOURCE.json').read_text())
+        upstream=json.loads((ROOT/'vendor/upstream/SOURCE.json').read_text())
+        for manifest in (engine,upstream):
+            self.assertEqual(manifest['source_repository']+'.git',lock['engine_repository'])
+            self.assertTrue(upstream['source_commit'].startswith(manifest['upstream_base']))
+
     def test_replay_all_changes(self):
         self.assertEqual(replay.verify(),(5,265))
     def test_separate_four_features_and_prerequisite(self):

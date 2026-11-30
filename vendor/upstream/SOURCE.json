@@ -1559,6 +1559,6 @@
   "layout": "Production implementation subset: engine, frontend, native-vision tools and original prose/code benchmark tooling; upstream deployment/evidence/golden payloads and unrelated architecture omitted; generic fleet template included for CMake configuration",
   "privacy": "Only generic deployment paths/documentation addresses substituted. Protocol literals retained unchanged for parser correctness. No tensor or vocabulary payload included.",
   "source_commit": "4e70b2ab551c2e24f541981f185d634881728bcb",
-  "source_repository": "https://github.com/ofan/pico-dgx-ds4",
+  "source_repository": "https://github.com/ofan/spark-dsf",
   "upstream_base": "4e70b2ab"
 }
