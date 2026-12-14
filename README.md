@@ -1,38 +1,61 @@
 # DeepSeek V4.1 Flash on four DGX Sparks
 
-Run DeepSeek V4.1 Flash across **4 × NVIDIA DGX Spark / GB10** machines with
-[Pico](https://github.com/Picom-code/pico-dgx-ds4). The chat API accepts text
-and images, with a **1,048,576-token context** and **16 request slots**.
+## Engine performance
 
-## Benchmarks
+[Pico](https://github.com/Picom-code/pico-dgx-ds4) reference setup: **4 × GB10 · Flash 1017 · GLP-39**
 
-[DeepSeek’s published scores](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/1589ebaad349c28fa53ee02584ff0b48c1728522/README.md)
-compare **Flash 1214** with **1017**. These are model scores, not Spark speed tests.
+- **Prefill: 10,042 tokens/s.** The engine read a fresh 32K prompt in **3.26 seconds**. In a separate long-context test, a **1,047,987-token** prompt took about **122 seconds** to first token (8,598 tokens/s).
+- **Output: 73.2 tokens/s** for a single code stream, **320.5 tokens/s** across 16. A simpler single-stream counting test reached **170.8 tokens/s** (median of three).
 
-| Benchmark | Flash 1214 | Flash 1017 |
-|---|---:|---:|
-| Terminal-Bench 4.1 | **61.1** | 39.2 |
-| Terminal-Bench Science 0.1 | **46.5** | 11.3 |
-| SWE-sweep | **13.1** | 4.9 |
-| OSWorld V2.1 (offline) | **83.3** | 74.9 |
-| THU-ResearchMath | **65.7** | 42.7 |
+| Output (tokens/s) | 1 stream | 4 streams | 8 streams | 16 streams |
+|---|---:|---:|---:|---:|
+| Prose | **72.3** | 107.2 | 156.1 | **236.4** |
+| Code | **73.2** | 161.5 | 261.5 | **320.5** |
 
-### On four Sparks
+Going from one stream to 16 increased total output **4.4× for code** and
+**3.3× for prose**. These rates exclude the wait for the first token.
+[Benchmarks and end-to-end latency](docs/benchmarks.md)
 
-- **1214:** First output took **651 ms** for arithmetic, **576 ms** for a tool call
-  and **972 ms** for an image. Each was measured once.
-- **1017:** Code generation reached **73.2 tokens/s** on one stream and **320.5 tokens/s**
-  across 16 streams combined. These rates exclude the wait for the first token.
+## One local API for text and images
 
-[Measurements and methodology](docs/benchmarks.md) · [Setup](docs/setup-spark.md) · [Build from source](docs/build.md)
+Point your chat or coding client at one OpenAI-compatible endpoint. The four
+Sparks share a single model with **1,048,576 tokens of context** and **16 request slots**.
 
-The public image targets **Flash 1017**. Its four-rank GPU qualification is pending.
+- **[GLP-39 steering](docs/steering.md)** is on by default. The *uncensored* preset aims to reduce refusals without changing the weights. Choose `--steering off` for stock behavior.
+- **[Native vision](docs/setup-spark.md#vision-and-session-notes)** lets you ask about a screenshot or diagram in the same chat. The reference build answered **88/88 image requests** correctly across six test images, both with and without steering.
+
+## Four Sparks, no network switch
+
+**4 × NVIDIA DGX Spark / GB10**, 128 GB each. Cable the machines directly in a
+**0 → 1 → 2 → 3 → 0** ring. Pico splits the work across all four GPUs. Each
+Spark exchanges results with its two neighbors over RoCE. Rank 0 serves the
+API and encodes images.
+
+- **CPU:** The launcher sets no CPU quota. Pico pins a thread to a core so it can relay GPU traffic without waiting for the core to wake on each exchange.
+- **GPU:** The November benchmarks used a **2,200 MHz** graphics clock ceiling to manage power and heat during long prompts. The launcher leaves your clocks alone.
+- **Under load:** A separate long-context run recorded **81 °C median, 86 °C peak** across four GPUs. [Setup, cooling and measurements](docs/setup-spark.md#cpu-gpu-and-cooling)
+
+## Install, pull, run
+
+Use an idle ring on a trusted network. Port **8888** has no authentication or TLS.
+
+1. **[Install once](docs/setup-spark.md#prerequisites).** Follow steps 1–5 to set up Docker and the ring, then convert and copy the Flash 1017 weights. The public image includes vision and GLP-39, not the text weights.
+2. **Pull the image** on each Spark: `cd /srv/pico/recipe && ./scripts/spark.py pull`. Wait for all four to finish.
+3. **Run** `./scripts/spark.py run` in all four terminals within 120 seconds. After **all four** ring tests pass, type `run` in each terminal to start serving.
+
+On rank 0, [test text and image requests](#5-wait-for-readiness--rank-0-only).
+Connect your client to `http://<rank-0-host>:8888/v1` with model `deepseek-v4.1-flash`.
+
+The public **1017** image differs from the benchmark build. Its four-rank GPU qualification is pending.
+In the [Flash 1214 test](docs/benchmarks.md#flash-1214-startup), all four workers were ready in **20–21 seconds**. No comparable 1214 throughput was recorded.
+
+[Setup guide](docs/setup-spark.md) · [Troubleshooting](docs/setup-spark.md#troubleshooting) · [Build from source](docs/build.md)
 
 <details>
-<summary>Flash 1017 · Launch, test and stop the public image</summary>
+<summary>Manual Docker commands, text and image checks, and shutdown</summary>
 
-Use Bash on an idle, trusted network. Stop if a check fails. The API on rank 0
-(port 8888) has no authentication or transport encryption. Do not expose it to the internet.
+If you used `spark.py run`, skip to **step 5**. For a manual install, use Bash
+and stop at the first failed check. Do not expose port 8888 to the internet.
 
 ### 1. Prepare the hosts and direct cables
 
@@ -48,25 +71,16 @@ The public image includes the vision files and GLP-39 vector. **It does not cont
 Engram shards or tokenizer. Use [setup steps 4–5](docs/setup-spark.md#4-build-converters-and-prepare-verified-model-files--build-host-only)
 to convert the pinned 1017 checkpoint and copy each rank’s files.
 
-**Verify** on every Spark before starting any rank:
-
-```bash
-(cd /srv/pico/model && sha256sum -c SHA256SUMS)
-```
+**Verify:** every checksum in the step 5 copy log ends in `OK`.
 
 ### 3. Pull the exact image and test the ring
 
-Run on every Spark:
+Use the [pull and ring checks in steps 6–7](docs/setup-spark.md#6-pull-and-verify-the-runtime--every-spark).
+The `docker pull` command pins this ARM64 image:
 
-```bash
-set -euo pipefail
-IMAGE=ghcr.io/ofan/deepseek-v41-flash-spark-public:2026.11.11-native-vision-sanitized-candidate-r4@sha256:bc042a4b33f56d8cbfcfac6f642f3ecf1f59c42ee7a9c26fed81fdfbae3bc979
-docker pull --platform linux/arm64 "$IMAGE"
-printf '%s\n' "$IMAGE" > /srv/pico/image.ref
-```
+`ghcr.io/ofan/deepseek-v41-flash-spark-public:2026.11.11-native-vision-sanitized-candidate-r4@sha256:bc042a4b33f56d8cbfcfac6f642f3ecf1f59c42ee7a9c26fed81fdfbae3bc979`
 
-**Verify:** complete the [image, disk and ring checks](docs/setup-spark.md#6-pull-and-verify-the-runtime--every-spark).
-Every rank must report `rank N: passed;` and exit zero.
+**Verify:** every rank must report `rank N: passed;` and exit zero.
 
 ### 4. Start all four ranks
 
@@ -212,7 +226,7 @@ Spark. A fresh installation has no previous serving version to restore.
 </details>
 
 <details>
-<summary>Flash 1017 · November 2026 performance and quality results</summary>
+<summary>Full timings, latency and serving checks</summary>
 
 These measurements come from the 1017 reference deployment, not the public image or 1214.
 
@@ -266,9 +280,8 @@ Both checks come from the same accepted production re-trial evidence above.
 **Serving acceptance check:** 14/14 local checks passed with GLP-39 enabled.
 These are not a Humanity’s Last Exam (HLE) score.
 
-**HLE without tools: Not measured.** DeepSeek reported 44.0% on the 1017 text-only
-subset. The 2,158 text-only questions were staged, but the only runs were diagnostics
-with a disclosed 32,768-token limit. The source launcher’s 262,144-token default was
+**HLE without tools: Not measured.** The 2,158 text-only questions were staged,
+but only diagnostics ran with a disclosed 32,768-token limit. The source launcher’s 262,144-token default was
 not a deployed production change. No recipe quality score or point delta is claimed.
 [HLE method and limits](docs/benchmarks.md#standardized-quality-comparison--dataset-staged)
 

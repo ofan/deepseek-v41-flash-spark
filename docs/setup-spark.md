@@ -1,4 +1,9 @@
-# Prepare four Sparks, one step at a time
+# Set up the four-Spark ring
+
+**First install:** complete steps 1–5 once. Then [pull and run](#pull-and-run-on-a-prepared-ring)
+on each Spark. The helper checks the image and the ring before launching. Steps
+6–8 show the manual alternative. [CPU, GPU and cooling](#cpu-gpu-and-cooling)
+explains the reference hardware settings; no clock changes are required.
 
 This guide prepares **your own idle machines**. It does not operate a remote group of machines.
 Do not paste host-changing commands onto an already serving machine. Use Bash for
@@ -8,7 +13,7 @@ approval. Stop on any failed verification; do not continue by removing a check.
 ## Prerequisites
 
 These instructions are for **Flash 1017**. The public image bundles its vision
-pack. Do not pair it with the 1214 text weights from the [benchmark comparison](benchmarks.md).
+pack. Do not pair it with the [1214 checkpoint](benchmarks.md#flash-1214-startup).
 
 - Four idle DGX Sparks with 128 GB unified memory each, ARM64 Linux, NVIDIA drivers,
   Docker with GPU access, and working RDMA utilities. You need administrator access
@@ -23,7 +28,8 @@ pack. Do not pair it with the 1214 text weights from the [benchmark comparison](
 - Access to GitHub, GHCR and the [pinned DeepSeek checkpoint](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/tree/1bae0e1088993b9b82de08f59de5be5a34e42170).
   The public image does not require a GitHub login.
 
-## Words used in this guide
+<details>
+<summary>Glossary: ranks, RoCE, model files and storage</summary>
 
 - A **GPU** is the processor that does the model's calculations; GB10 is the chip in a Spark.
 - **ARM64**, reported as `aarch64`, is the processor type these binaries require.
@@ -53,6 +59,8 @@ pack. Do not pair it with the 1214 text weights from the [benchmark comparison](
 - **Firmware** is software inside a network adapter; the **kernel** is the operating system's core, and a memory **page** is a fixed-size block it manages.
 - **CUDA** is NVIDIA's GPU programming toolkit; **CMake**, **g++** and **Cargo** are build tools.
 - **HTTP** is the web request protocol; an **endpoint** is a URL receiving those requests.
+
+</details>
 
 ## Before step 1: collect the inputs
 
@@ -444,6 +452,37 @@ only its own large rank file and two Engram shards plus the common files. Keep t
 original receipts on the build host. `rsync --partial` retains an interrupted copy
 for resumption; do not interpret its partial file as verified. Rerun the checksums.
 
+## Pull and run on a prepared ring
+
+Use one terminal per Spark on a trusted network. This shortcut is for a **fresh
+install** with the step 5 files in place, an empty spill directory on the model
+disk and no existing `pico` container. It does not configure networking, change
+clocks or stop services. Rank 0 opens port 8888 without authentication or TLS.
+
+```bash
+cd /srv/pico/recipe
+./scripts/spark.py pull
+```
+
+**Verify:** wait for `pull verified` on ranks 0, 1, 2 and 3. The helper checks the
+local model hashes, pulls the [pinned ARM64 image](../sources.lock.json), and
+checks GB10 access and the 192 GiB disk reserve. Allow extra space for the pull.
+
+Run this on all four within 120 seconds of one another:
+
+```bash
+./scripts/spark.py run
+```
+
+**Verify:** wait for `rank N: passed;` on **all four** before typing `run` in
+each terminal within 120 seconds. This launches with GLP-39. For stock behavior,
+use `./scripts/spark.py run --steering off` on all four instead. If a check fails,
+do not confirm launch on any Spark. [Diagnose the failure](#troubleshooting) first.
+
+Continue with the [readiness, text and image checks](../README.md#5-wait-for-readiness--rank-0-only).
+**Skip the manual steps below** if you used the helper. To resume saved containers,
+use [stop and resume](../README.md#8-stop-resume-and-roll-back--all-four-nodes) instead.
+
 ## 6. Pull and verify the runtime — every Spark
 
 ```bash
@@ -536,7 +575,7 @@ option); seek your vendor's kernel guidance, do not change boot options automati
 
 ## 8. Start and use the stack
 
-Continue with [step 4 in the README](../README.md#4-start-all-four-ranks) under **Flash 1017 · Launch, test and stop the public image**.
+Continue with [step 4 in the README](../README.md#4-start-all-four-ranks) under **Manual Docker commands, text and image checks, and shutdown**.
 Its launch, health, text, image, stop and rollback commands are the serving contract.
 Keep **GLP-39 ON by default, alpha 0.75, layers 1–39**: explicitly pass
 `--steering glp39` on every rank. Explicit `--steering off` on every rank is the
@@ -651,6 +690,35 @@ check is **not** a GPU qualification or a completed long-output test. No changed
 image digest or new performance/quality result is claimed. To roll back at the
 next drained stop/start, remove the mount and entrypoint override and use the
 original README image command; the immutable image is unchanged.
+
+## CPU, GPU and cooling
+
+The four Sparks serve **one** model. Direct RoCE links carry intermediate results
+between neighbors without a switch. To reach the opposite Spark, each node sends
+half its data through each neighbor. Keep both paths connected; the management network
+cannot substitute for a failed link.
+
+| Resource | Reference setup | Why it matters |
+|---|---|---|
+| CPU | No Docker CPU quota or frequency limit set by the recipe | Pico [pins a communication thread](../vendor/engine/ds41f-4xgx10-switchless/engine/comm/ring.h) to relay transfers while the GPUs work. Giving it CPU time avoids waiting for a core to wake on each exchange. |
+| GPU | 2,200 MHz graphics ceiling on all four GB10s | Limits boost during long prefills to manage heat. This is a clock limit, not a wattage cap. The post-run [clock samples](benchmarks/2026-11-13-gpu-cap.json) were 2,184–2,190 MHz. |
+| Cooling | **81 °C median, 86 °C peak** GPU temperature in a separate [long-context test](benchmarks.md#gpu-temperatures-under-load) | Give each unit room to exhaust hot air without feeding the next unit’s intake. Check every GPU, not just rank 0. |
+
+**What does the clock limit buy?** On a different, eight-Spark rack,
+[AL-Engr measured](https://al-engr.com/inference-box.html#power) wall power
+of **1,717 W at stock clocks vs. 1,345 W at 2,200 MHz** during long prompts:
+**22% less power** without a measured loss in decode speed. This four-Spark
+ring has no equivalent capped vs. uncapped measurement. Its **4.4×** gain in
+code output came from running 16 streams instead of one, not changing clocks.
+
+**Why leave the CPU alone?** In a separate [CPU-only test on one Spark](https://al-engr.com/dgx-spark-how-we-run-them.html),
+limiting the X925 cores to 2,808 MHz brought the CPU reading from about 94 °C
+to 79.7 °C at the cost of 16.5% less CPU work. That test used all 20 cores and
+no model. The launcher changes neither the CPU governor nor GPU clocks.
+
+To watch GPU temperature, utilization and clock speed on your own nodes during a
+workload, run `nvidia-smi --query-gpu=temperature.gpu,utilization.gpu,clocks.gr --format=csv -l 2`.
+Stop the display with Ctrl+C. These are GPU readings, not CPU or room temperatures.
 
 ## Optional tuning — not required commands for first launch
 

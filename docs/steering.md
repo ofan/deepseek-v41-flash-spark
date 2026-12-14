@@ -1,14 +1,20 @@
 # GLP-39 runtime steering (ON by default)
 
-**Default: ON, alpha 0.75, layers 1–39.** Fresh setups use `--steering glp39` on every rank. Explicit `--steering off` on every rank opts out; stock DeepSeek-V4.1-Flash-1017 is usable without a vector in that mode. Steering uses a runtime direction file and does not modify model weights.
+GLP-39 is the recipe’s *uncensored* preset. It aims to reduce refusals at runtime
+without rewriting or duplicating the model weights. A response can still be a
+refusal. You can use native vision with either setting.
 
-Implementation is included in `vendor/engine/`; its consolidated change is
-`patches/0002-glp-steering.patch`, applied in the documented series. Building does
-not need an external engine checkout. The fresh decode rates in [benchmarks](benchmarks.md)
-were measured with GLP-39 on; the recipe default is now ON at the same setting. Stock fidelity and image
-answers below are accepted production checks, not qualification of the public twin.
+| Launch on all four Sparks | Behavior |
+|---|---|
+| `./scripts/spark.py run` | GLP-39 on, alpha 0.75, layers 1–39. This is the setting used for the [decode benchmarks](benchmarks.md). |
+| `./scripts/spark.py run --steering off` | Stock model, same weights, no steering vector required. |
 
-## What it does
+Use the same choice on every rank. The [first-install helper](setup-spark.md#pull-and-run-on-a-prepared-ring)
+passes the mode explicitly because the published image predates the new default.
+
+## How it works
+
+[Engine implementation](../vendor/engine/) · [GLP-39 patch](../patches/0002-glp-steering.patch)
 
 msuiche's GLP-39 is a **spec-v1** projective direction file for the `residual_stream_post_layer` hook. At selected layer boundaries, the engine folds the layer write into the four residual streams using a rounded multiply followed by four FP32 FMAs, rounds to BF16, and projects each stream independently:
 

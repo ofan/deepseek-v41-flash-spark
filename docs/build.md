@@ -1,12 +1,12 @@
 # Build from the included implementation
 
-This recipe pins **DeepSeek-V4.1-Flash-1017**. The [1214 reference run](benchmarks.md)
+This recipe pins **DeepSeek-V4.1-Flash-1017**. The [1214 startup test](benchmarks.md#flash-1214-startup)
 used a different checkpoint and vision pack. The public image and bundled vision
 extractor target 1017; changing only the download URL would mix model revisions.
 
 ## Choose a route
 
-1. **Run the public runtime:** prepare verified text assets, then follow the README.
+1. **Run the public runtime:** [prepare the four hosts and text assets](setup-spark.md#prerequisites), then [pull and run](setup-spark.md#pull-and-run-on-a-prepared-ring).
    No engine download or private artifact is needed.
 2. **Rebuild from source:** use `vendor/engine/`, compile on an off-serving ARM64
    CUDA13 host, prepare model/vision assets and assemble a **new unqualified image**.

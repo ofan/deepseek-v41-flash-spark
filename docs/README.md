@@ -1,17 +1,18 @@
-# Documentation guide
+# Run Pico on four DGX Sparks
 
-[Flash 1214 results](benchmarks.md) cover the December reference deployment and
-DeepSeek’s published model scores. The public image and setup instructions are
-for **Flash 1017**. Their vision assets are not interchangeable.
+| Start here | What you’ll find |
+|---|---|
+| [Engine performance](benchmarks.md) | Prefill, streaming output, end-to-end latency and temperatures under load. |
+| [Connect the four Sparks](setup-spark.md) | Hardware, the switchless ring, model preparation and cooling. |
+| [Pull and run](setup-spark.md#pull-and-run-on-a-prepared-ring) | Two commands once the four hosts and text weights are ready. |
+| [GLP-39 steering](steering.md) | Switch between the default *uncensored* preset and stock behavior without changing weights. |
+| [Use native vision](../README.md#7-send-an-image-and-read-the-answer--rank-0-only) | Send a test image to rank 0 and check the reply. |
+| [Build from source](build.md) | Rebuild the engine and prepare your own runtime. |
 
-For first-time users:
+The public image and throughput measurements use **Flash 1017**. The separate
+[Flash 1214 startup run](benchmarks.md#flash-1214-startup) used a different vision pack.
 
-1. [Overview, benchmarks and launch examples](../README.md).
-2. [Hardware, host and fabric preparation](setup-spark.md).
-3. [Build from included source and prepare model assets](build.md).
-4. [GLP-39 steering, ON by default (explicit opt-out)](steering.md).
-5. [Benchmarks, method, latency caveats and public timing receipts](benchmarks.md).
-6. [November public image and qualification status](completion-report.md).
+## Source and release records
 
 `vendor/` and `patches/` are the source inputs used by the recipe. `sources.lock.json`
 is the asset/source pin set. No external engine checkout is required.
