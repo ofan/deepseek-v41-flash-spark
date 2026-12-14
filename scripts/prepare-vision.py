@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Stage vision from pinned PUBLIC checkpoint + fork. Plan-only unless --execute.
 
-Uses the fork's exact range extractor; never reconverts text rank files.
+Use local shards for 1214 or the pinned range extractor for legacy 1017.
 Requires a separately acquired pinned checkpoint. Does not print tensor values.
 """
 import argparse
@@ -47,6 +47,43 @@ def inventory(checkpoint,index):
     if payload!=970536960:raise ValueError('Unexpected vision payload size')
     return tensors,heads
 
+def pack_1214(ck, out, expected):
+    """Reproduce the reference 1214 safetensors layout from local checkpoint bytes."""
+    tensors, heads = inventory(ck, json.loads((ck/'model.safetensors.index.json').read_text()))
+    # Aligner and vision tensors in name order, followed by the three delimiters.
+    tensors.sort(key=lambda t: (t['name'].startswith('image_'), t['name']))
+    entries = {}
+    offset = 0
+    for t in tensors:
+        start, end = t['data_offsets']
+        if not 0 <= start < end:
+            raise ValueError('Invalid vision tensor range')
+        entries[t['name']] = dict(dtype=t['dtype'], shape=t['shape'], data_offsets=[offset, offset+end-start])
+        offset += end-start
+    raw = json.dumps(entries, separators=(',', ':')).encode()
+    raw += b' ' * (-len(raw) % 8)
+    out.mkdir(parents=True, exist_ok=True)
+    pack = out/'vision.safetensors'
+    if pack.exists():
+        raise ValueError('Refusing to replace an existing vision pack')
+    partial = out/'vision.safetensors.partial'
+    with partial.open('xb') as dest:
+        dest.write(struct.pack('<Q', len(raw)) + raw)
+        for t in tensors:
+            start, end = t['data_offsets']
+            with (ck/t['shard']).open('rb') as src:
+                src.seek(8 + len(heads[t['shard']][0]) + start)
+                remaining = end-start
+                while remaining:
+                    chunk = src.read(min(remaining, 8 << 20))
+                    if not chunk:
+                        raise ValueError('Truncated vision tensor: ' + t['name'])
+                    dest.write(chunk)
+                    remaining -= len(chunk)
+    if sha(partial) != expected:
+        raise ValueError('Flash 1214 vision pack hash mismatch')
+    partial.rename(pack)
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--checkpoint',type=Path,required=True)
@@ -55,6 +92,16 @@ def main():
     p.add_argument('--output',type=Path,default=ROOT/'bundle/vision')
     p.add_argument('--execute',action='store_true')
     a=p.parse_args();lock=json.loads((ROOT/'sources.lock.json').read_text())
+    if a.checkpoint_revision == lock['flash_1214']['model_revision']:
+        pin = lock['flash_1214']
+        if not a.execute:
+            print(json.dumps({'mode': 'plan-only', 'checkpoint_revision': a.checkpoint_revision,
+                              'source': 'local shards', 'output': str(a.output/'vision.safetensors'),
+                              'expected_pack_sha256': pin['vision_pack_sha256']}, indent=2))
+            return
+        pack_1214(a.checkpoint, a.output, pin['vision_pack_sha256'])
+        print('Flash 1214 vision pack verified.')
+        return
     if a.checkpoint_revision!=lock['model_revision']:p.error('Wrong checkpoint revision')
     source=a.source.resolve();ck=a.checkpoint.resolve();out=a.output.resolve()
     tools=source/lock['source_directory']/'tools/vision'

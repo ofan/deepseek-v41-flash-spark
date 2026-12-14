@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1120 204" width="1120" height="204" role="img" aria-labelledby="title desc">
+  <title id="title">Flash Spark — DeepSeek V4.1 Flash on four DGX Sparks</title>
+  <desc id="desc">A white and orange angular wordmark beside four directly cabled Spark computers forming a closed ring.</desc>
+  <defs>
+    <linearGradient id="sky" x2="1" y2="0">
+      <stop stop-color="#0c1520"/><stop offset=".65" stop-color="#101b29"/><stop offset="1" stop-color="#172736"/>
+    </linearGradient>
+    <pattern id="board" width="32" height="16" patternUnits="userSpaceOnUse">
+      <path d="M0 0 32 16M32 0 0 16" stroke="#456580" stroke-width=".7" opacity=".4"/>
+      <circle cx="16" cy="8" r="1.2" fill="#53728d"/>
+    </pattern>
+    <linearGradient id="fade"><stop stop-color="white" stop-opacity="0"/><stop offset=".7" stop-color="white"/></linearGradient>
+    <mask id="mesh"><path fill="url(#fade)" d="M585 0h535v204H585z"/></mask>
+    <linearGradient id="lid" x2=".7" y2="1">
+      <stop stop-color="#ffe3ad"/><stop offset="1" stop-color="#cea16d"/>
+    </linearGradient>
+    <g id="spark" stroke-linejoin="round">
+      <path d="M-37 4 0-14 37 4v7L0 30l-37-19Z" fill="#08111d" opacity=".65"/>
+      <path d="M-36-9 0 9 36-9V7L0 25-36 7Z" fill="#714836" stroke="#ffca8b" stroke-width="1.4"/>
+      <path d="M-36-9 0 9v16L-36 7Z" fill="#ab714b"/>
+      <path d="M-36-9 0-27 36-9 0 9Z" fill="url(#lid)" stroke="#ffe8c2" stroke-width="1.8"/>
+      <path d="M-30-2 0 13 31-2v7L0 20-30 5Z" fill="#18232c"/>
+      <path d="M-26 2-6 12M6 12 26 2" stroke="#9c7e60" stroke-width="5" stroke-dasharray="1.2 2.5"/>
+      <path d="m-16-9 17 8m-12-10L6-3m-12-10 17 8m-12-10 17 8" stroke="#a97546" stroke-width="1.5"/>
+      <circle cx="-3" cy="15" r="1.8" fill="#b1fff3"/>
+    </g>
+    <!-- The cut corners and angled terminals share a 60 by 76 grid. -->
+    <path id="F" d="M0 0h60v16H18v15h34v16H18v29H0Z"/>
+    <path id="L" d="M0 0h18v60h40v16H0Z"/>
+    <path id="A" fill-rule="evenodd" d="M0 76V13L13 0h34l13 13v63H42V52H18v24ZM18 37h24V16H18Z"/>
+    <path id="S" d="M60 0 57 16H18v14h30l12 12v22L48 76H0l3-16h39V46H12L0 34V12L12 0Z"/>
+    <path id="H" d="M0 0h18v30h24V0h18v76H42V46H18v30H0Z"/>
+    <path id="P" fill-rule="evenodd" d="M0 0h48l12 12v27L48 51H18v25H0ZM18 16v19h24V16Z"/>
+    <path id="R" fill-rule="evenodd" d="M0 0h48l12 12v25L48 49l16 27H43L28 50H18v26H0ZM18 16v18h24V16Z"/>
+    <path id="K" d="M0 0h18v30h8L43 0h21L41 37l24 39H43L26 46h-8v30H0Z"/>
+  </defs>
+  <rect width="1120" height="204" rx="12" fill="url(#sky)"/>
+  <path fill="url(#board)" mask="url(#mesh)" d="M585 0h535v204H585z"/>
+  <g transform="translate(53 43) skewX(-9)">
+    <g fill="#f3f8ff">
+      <use xlink:href="#F"/><use xlink:href="#L" x="69"/><use xlink:href="#A" x="135"/>
+      <use xlink:href="#S" x="204"/><use xlink:href="#H" x="273"/>
+    </g>
+    <g fill="#ff863e">
+      <use xlink:href="#S" x="363"/><use xlink:href="#P" x="432"/><use xlink:href="#A" x="501"/>
+      <use xlink:href="#R" x="570"/><use xlink:href="#K" x="641"/>
+    </g>
+  </g>
+  <text x="41" y="164" font-family="'DejaVu Sans Mono', Consolas, monospace" font-size="27" font-weight="bold" letter-spacing="1.6" fill="#c5d5e6">DeepSeek V4.1 Flash<tspan x="409" fill="#ff863e">//</tspan><tspan x="477">4 × DGX Spark</tspan></text>
+  <g transform="translate(931 101)">
+    <path d="M-121 0 0-61 121 0 0 61Z" fill="none" stroke="#0b1523" stroke-width="14"/>
+    <path d="M-121 0 0-61 121 0 0 61Z" fill="none" stroke="#ff833d" stroke-width="7"/>
+    <path d="M-121 0 0-61 121 0 0 61Z" fill="none" stroke="#ffde9f" stroke-width="2"/>
+    <path d="m-70-26 15-7m107-2 15 8m3 53-15 7m-107 2-15-8" stroke="#fff2d3" stroke-width="5"/>
+    <use xlink:href="#spark" y="-61"/><use xlink:href="#spark" x="121"/>
+    <use xlink:href="#spark" x="-121"/><use xlink:href="#spark" y="61"/>
+    <path fill="#ff863e" d="M-1-20h14L3-4h11L-9 21l5-17h-10Z"/>
+  </g>
+</svg>

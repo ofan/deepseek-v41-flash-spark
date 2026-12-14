@@ -12,8 +12,9 @@ approval. Stop on any failed verification; do not continue by removing a check.
 
 ## Prerequisites
 
-These instructions are for **Flash 1017**. The public image bundles its vision
-pack. Do not pair it with the [1214 checkpoint](benchmarks.md#flash-1214-startup).
+These instructions install **Flash 1214**. Four-rank GPU qualification of this public build is pending. The public image supplies the engine,
+frontend, encoder and GLP-39. The launcher mounts the matching 1214 vision weights
+on rank 0 instead of using the image’s older pack. [How it works](build.md#how-the-1214-install-works)
 
 - Four idle DGX Sparks with 128 GB unified memory each, ARM64 Linux, NVIDIA drivers,
   Docker with GPU access, and working RDMA utilities. You need administrator access
@@ -25,7 +26,7 @@ pack. Do not pair it with the [1214 checkpoint](benchmarks.md#flash-1214-startup
 - A separate ARM64 build host with CUDA 13.0, CMake 3.28+, g++ 13.3 / C++20,
   Python 3.12 and Rust. Keep space for the full checkpoint and converted files
   at the same time. Do not build on a serving Spark.
-- Access to GitHub, GHCR and the [pinned DeepSeek checkpoint](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/tree/1bae0e1088993b9b82de08f59de5be5a34e42170).
+- Access to GitHub, GHCR and the [pinned DeepSeek checkpoint](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/tree/8108c1f477ea07125394e8be834696f6f9b13cfe).
   The public image does not require a GitHub login.
 
 <details>
@@ -37,7 +38,7 @@ pack. Do not pair it with the [1214 checkpoint](benchmarks.md#flash-1214-startup
 - A **rank** is one of those four workers, numbered 0, 1, 2 and 3; a **node** is its machine.
 - **QSFP** is the connector family used by the high-speed network cables.
 - A **RoCE ring** is a direct loop of network links that lets the GPUs exchange memory without an ordinary network switch.
-- **RDMA** is that direct memory transfer; **native verbs** are the low-level network operations Pico uses for it.
+- **RDMA** is that direct memory transfer; **native verbs** are the low-level network operations the engine uses for it.
 - A **network interface** is a named network connection; a **device** here is its RDMA adapter name.
 - A **domain** is one of the two independent network paths used in each direction.
 - A **CIDR** value is a network address followed by the number of bits identifying its network, written as an address and a suffix such as `/30`.
@@ -135,7 +136,7 @@ and convert weights. It can use the same directory layout without being a rank.
 The following commands refuse a second clone rather than overwriting your work.
 
 ```bash
-sudo install -d -o "$(id -u)" -g "$(id -g)" /srv/pico /srv/pico/model /srv/pico/spill /srv/pico/tools
+sudo install -d -o "$(id -u)" -g "$(id -g)" /srv/pico /srv/pico/model-1214 /srv/pico/spill /srv/pico/tools
 cd /srv/pico
 test ! -e recipe
 git clone https://github.com/ofan/deepseek-v41-flash-spark.git recipe
@@ -290,7 +291,9 @@ separate private fork. If `work/source` already exists, verify it rather than
 running the first-time staging command again:
 `python3 -B scripts/source_tree.py --verify work/source/engine`.
 
-Download the official checkpoint. Hugging Face is the publisher's model download
+Download the official 1214 checkpoint into a fresh directory. The converter reads all
+48 shards once to verify their hashes before converting them, then extracts the
+vision weights locally. No separate vision download is needed. Hugging Face is the publisher's model download
 service. The CLI (command-line interface) below is installed in an isolated Python environment so the
 operating system Python is not changed. If the publisher requires an account,
 accept its terms and use `work/download-env/bin/hf auth login` locally after installing the CLI; never paste credentials into
@@ -302,15 +305,15 @@ cd /srv/pico/recipe
 python3 -m venv work/download-env
 work/download-env/bin/python -m pip install huggingface_hub
 df -B1 /srv/pico/recipe
-work/download-env/bin/hf download deepseek-ai/DeepSeek-V4.1-Flash-1017 \
-  --revision 1bae0e1088993b9b82de08f59de5be5a34e42170 --dry-run
+work/download-env/bin/hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
+  --revision 8108c1f477ea07125394e8be834696f6f9b13cfe --dry-run
 # Review the download size and disk budget before the real download.
-work/download-env/bin/hf download deepseek-ai/DeepSeek-V4.1-Flash-1017 \
-  --revision 1bae0e1088993b9b82de08f59de5be5a34e42170 --local-dir work/checkpoint
-python3 -B scripts/convert-assets.py --checkpoint work/checkpoint \
-  --checkpoint-revision 1bae0e1088993b9b82de08f59de5be5a34e42170
-python3 -B scripts/convert-assets.py --checkpoint work/checkpoint \
-  --checkpoint-revision 1bae0e1088993b9b82de08f59de5be5a34e42170 --execute
+work/download-env/bin/hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
+  --revision 8108c1f477ea07125394e8be834696f6f9b13cfe --local-dir work/checkpoint-1214
+python3 -B scripts/convert-assets.py --checkpoint work/checkpoint-1214 \
+  --checkpoint-revision 8108c1f477ea07125394e8be834696f6f9b13cfe
+python3 -B scripts/convert-assets.py --checkpoint work/checkpoint-1214 \
+  --checkpoint-revision 8108c1f477ea07125394e8be834696f6f9b13cfe --execute
 ```
 
 **Verify:** download exits zero at that revision; conversion ends with
@@ -323,7 +326,10 @@ python3 - <<'CHECK'
 import json
 from pathlib import Path
 r = json.loads(Path('bundle/model/asset-hashes.json').read_text())
-assert r['revision'] == '1bae0e1088993b9b82de08f59de5be5a34e42170'
+assert r['revision'] == '8108c1f477ea07125394e8be834696f6f9b13cfe'
+pin = json.loads(Path('sources.lock.json').read_text())['flash_1214']
+assert r['model'] == pin['model_repository']
+assert r['sha256']['vision.safetensors'] == pin['vision_pack_sha256']
 assert r['all_conversion_commands_exit_zero'] is True
 assert r['all_verification_commands_exit_zero'] is True
 for n in range(4):
@@ -402,6 +408,8 @@ receipt = json.loads(Path('bundle/model/asset-hashes.json').read_text())
 for rank in range(4):
     names = [f'rank{rank}.dsw', f'engram-l1-r{rank}of4.bin',
              f'engram-l14-r{rank}of4.bin', 'engram_hashmap.bin']
+    if rank == 0 and 'vision.safetensors' in receipt['sha256']:
+        names.append('vision.safetensors')
     names += sorted(n for n in receipt['sha256'] if n.endswith('.json'))
     assert 'tokenizer.json' in names and 'config.json' in names
     assert all(Path(n).name == n for n in names)
@@ -428,27 +436,29 @@ test "${#NODES[@]}" -eq 4
 for RANK in 0 1 2 3; do
   NODE=${NODES[$RANK]}
   test -n "$NODE" && test "${NODE#-}" = "$NODE" && test "${NODE#*REPLACE_}" = "$NODE"
-  ssh "$NODE" 'test -d /srv/pico/model && test -d /srv/pico/tools'
+  ssh "$NODE" 'test -d /srv/pico/model-1214 && test -d /srv/pico/tools'
   test "$(ssh "$NODE" git -C /srv/pico/recipe rev-parse HEAD)" = "$(git rev-parse HEAD)"
   # Check capacity before copying; IMAGE will be pulled separately in step 6.
   BYTES=$(cat "work/deploy/rank${RANK}.bytes")
   ssh "$NODE" python3 - "$BYTES" <<'CAPACITY'
 import shutil, sys
-assert shutil.disk_usage('/srv/pico/model').free >= int(sys.argv[1]) + 192 * 2**30
+assert shutil.disk_usage('/srv/pico/model-1214').free >= int(sys.argv[1]) + 192 * 2**30
 print('PASS: model staging capacity')
 CAPACITY
-  rsync -a --partial --files-from="work/deploy/rank${RANK}.files" bundle/model/ "$NODE:/srv/pico/model/"
-  rsync -a "work/deploy/rank${RANK}.sha256" "$NODE:/srv/pico/model/SHA256SUMS"
+  rsync -a --partial --files-from="work/deploy/rank${RANK}.files" bundle/model/ "$NODE:/srv/pico/model-1214/"
+  rsync -a bundle/model/asset-hashes.json "$NODE:/srv/pico/model-1214/asset-hashes.json"
+  rsync -a "work/deploy/rank${RANK}.sha256" "$NODE:/srv/pico/model-1214/SHA256SUMS"
   rsync -a work/compiled/engine/comm/ring_test "$NODE:/srv/pico/tools/ring_test"
   rsync -a /srv/pico/fleet.conf "$NODE:/srv/pico/fleet.conf"
-  ssh "$NODE" 'cd /srv/pico/model && sha256sum -c SHA256SUMS'
+  ssh "$NODE" 'cd /srv/pico/model-1214 && sha256sum -c SHA256SUMS'
 done
 ```
 
 **Verify:** the copy loop also requires each clone to match the build-host commit.
 If it does not, stop and check the local work before updating that clone; do not
 force-update it. Every checksum line must end `OK`, all commands exit zero, and each node has
-only its own large rank file and two Engram shards plus the common files. Keep the
+only its own large rank file and two Engram shards plus the common files. Rank 0
+also gets `vision.safetensors`. All four get the same conversion receipt. Keep the
 original receipts on the build host. `rsync --partial` retains an interrupted copy
 for resumption; do not interpret its partial file as verified. Rerun the checksums.
 
@@ -464,9 +474,12 @@ cd /srv/pico/recipe
 ./scripts/spark.py pull
 ```
 
-**Verify:** wait for `pull verified` on ranks 0, 1, 2 and 3. The helper checks the
-local model hashes, pulls the [pinned ARM64 image](../sources.lock.json), and
-checks GB10 access and the 192 GiB disk reserve. Allow extra space for the pull.
+**Verify:** wait for `Selected Flash 1214` and `pull verified` on ranks 0, 1, 2 and 3.
+Check that the profile hash printed on all four matches before starting the ring.
+The helper checks the conversion receipt and local hashes, pulls the [pinned ARM64 image](../sources.lock.json),
+checks GB10 access and the 192 GiB disk reserve, and writes `/srv/pico/profile-1214.json`.
+Allow extra space for the pull. Stop if any node reports legacy 1017: it is missing
+`/srv/pico/model-1214`. Never mix the two installations on one ring.
 
 Run this on all four within 120 seconds of one another:
 
@@ -487,14 +500,18 @@ use [stop and resume](../README.md#8-stop-resume-and-roll-back--all-four-nodes) 
 
 ```bash
 set -euo pipefail
-IMAGE=ghcr.io/ofan/deepseek-v41-flash-spark-public:2026.11.11-native-vision-sanitized-candidate-r4@sha256:bc042a4b33f56d8cbfcfac6f642f3ecf1f59c42ee7a9c26fed81fdfbae3bc979
-docker pull --platform linux/arm64 "$IMAGE"
-printf '%s\n' "$IMAGE" > /srv/pico/image.ref
+cd /srv/pico/recipe
+./scripts/spark.py pull
+test -s /srv/pico/profile-1214.json
+sha256sum /srv/pico/profile-1214.json
+IMAGE=$(cat /srv/pico/image.ref)
 docker image inspect "$IMAGE" --format '{{.Architecture}} {{json .RepoDigests}}'
 docker run --rm --gpus all --entrypoint nvidia-smi "$IMAGE" --query-gpu=name --format=csv,noheader
 ```
 
-**Verify:** pull/inspect shows digest
+**Verify:** even the manual launch requires the profile written by `spark.py pull`.
+Check `Selected Flash 1214`, `pull verified` and the same profile SHA-256 on all four.
+The pull/inspect output must show digest
 `sha256:bc042a4b33f56d8cbfcfac6f642f3ecf1f59c42ee7a9c26fed81fdfbae3bc979`,
 architecture `arm64`, and the one-shot GPU check prints `NVIDIA GB10`. No GHCR login
 is required. That check does not load the model or qualify the vision encoder.
@@ -509,7 +526,7 @@ their existing use as part of the 160 GiB budget instead of deleting them.
 python3 - <<'SPACE'
 import shutil
 from pathlib import Path
-model, spill = Path('/srv/pico/model'), Path('/srv/pico/spill')
+model, spill = Path('/srv/pico/model-1214'), Path('/srv/pico/spill')
 assert model.stat().st_dev == spill.stat().st_dev, 'Different disks: calculate both budgets separately; stop here'
 assert not any(spill.iterdir()), 'Existing sessions: preserve them and review remaining spill budget; stop here'
 free = shutil.disk_usage(spill).free
@@ -689,7 +706,7 @@ Success is one frontend command containing `--max-tokens 262144`, followed by
 check is **not** a GPU qualification or a completed long-output test. No changed
 image digest or new performance/quality result is claimed. To roll back at the
 next drained stop/start, remove the mount and entrypoint override and use the
-original README image command; the immutable image is unchanged.
+original README image command with the 1214 profile and vision mounts intact; the immutable image is unchanged.
 
 ## CPU, GPU and cooling
 
@@ -700,7 +717,7 @@ cannot substitute for a failed link.
 
 | Resource | Reference setup | Why it matters |
 |---|---|---|
-| CPU | No Docker CPU quota or frequency limit set by the recipe | Pico [pins a communication thread](../vendor/engine/ds41f-4xgx10-switchless/engine/comm/ring.h) to relay transfers while the GPUs work. Giving it CPU time avoids waiting for a core to wake on each exchange. |
+| CPU | No Docker CPU quota or frequency limit set by the recipe | The engine [pins a communication thread](../vendor/engine/ds41f-4xgx10-switchless/engine/comm/ring.h) to relay transfers while the GPUs work. Giving it CPU time avoids waiting for a core to wake on each exchange. |
 | GPU | 2,200 MHz graphics ceiling on all four GB10s | Limits boost during long prefills to manage heat. This is a clock limit, not a wattage cap. The post-run [clock samples](benchmarks/2026-11-13-gpu-cap.json) were 2,184–2,190 MHz. |
 | Cooling | **81 °C median, 86 °C peak** GPU temperature in a separate [long-context test](benchmarks.md#gpu-temperatures-under-load) | Give each unit room to exhaust hot air without feeding the next unit’s intake. Check every GPU, not just rank 0. |
 
@@ -738,7 +755,7 @@ Stop the display with Ctrl+C. These are GPU readings, not CPU or room temperatur
 - **Fabric packet handling:** recorded interface-scoped `arp_ignore / arp_announce /
   rp_filter` values were **1 / 2 / 2**. These control address replies and source-path
   validation. Do not set them globally without an approved network plan.
-- Pico uses its own RDMA operations, not **NCCL** (NVIDIA's collective communication
+- The engine uses its own RDMA operations, not **NCCL** (NVIDIA's collective communication
   library). Settings for switched network congestion control are not a substitute
   for direct-link validation. No specific TCP buffer sizes are established here.
 
@@ -749,7 +766,7 @@ runs it and shares the resulting **embedding spans** (rows of those numbers) wit
 all ranks. Keep `VISION_SDPA_OPT_IN=0` (the tested image calculation path) and
 serialized encoding (one encoder operation at a time). BF16 is a 16-bit number
 format: **0.904 GiB** counts only BF16 tower weights, not all runtime memory.
-The historical six-fixture check passed **88/88 OFF and 88/88 GLP-39**; it does not
+The 1017 six-fixture check passed **88/88 OFF and 88/88 GLP-39**; it does not
 qualify a new runtime. Image-bearing conversations are re-encoded, not restored
 from a saved image-prefix cache. A cache is previously computed work reused later.
 Keep `/srv/pico/spill` intact when stopping or rolling back.
@@ -765,9 +782,9 @@ inspection, not a guessed host change.
 | Image pull denied or interrupted | Wrong image name/digest, no route, or full image disk. The artifact is public. | Set `IMAGE=$(cat /srv/pico/image.ref)` and run `docker pull --platform linux/arm64 "$IMAGE"` after checking `df -h` and registry reachability. If the reference file was never created, repeat step 6 first. Do not substitute a private image. |
 | Container name already in use | A previous installation or stopped attempt already exists. | Run `docker inspect pico --format '{{.State.Running}} {{.Image}}'`; use [the stop and rollback instructions](../README.md#8-stop-resume-and-roll-back--all-four-nodes) to resume it or save a rollback. Do not remove it blindly. |
 | Rank waits; health never becomes `ok` | A peer is absent or the direct network plan is wrong. | Run `docker ps -a --filter name=pico` and `docker logs --tail 100 pico` on all four; check their unique `/srv/pico/rank` values. Stop all four with `docker stop --time 120 pico`, correct the approved fleet/port input and repeat setup step 7, then run `docker start pico` on all four and recheck health. |
-| File hash/profile mismatch | An incomplete copy, wrong revision or mixed binary/asset set. | Run `(cd /srv/pico/model && sha256sum -c SHA256SUMS)`; repeat setup step 5's `rsync` for the failed files, then rerun hashes. For packaged runtime mismatches, re-pull the pinned image; do not edit expected hashes. |
+| File hash/profile mismatch | An incomplete copy, wrong revision or mixed binary/asset set. | Run `(cd /srv/pico/model-1214 && sha256sum -c SHA256SUMS)`; repeat setup step 5's `rsync` for the failed files, then rerun hashes. For packaged runtime mismatches, re-pull the pinned image; do not edit expected hashes. |
 | GPU/RDMA permission or memory registration failure | The container cannot access the GPU/network device, or the kernel cannot register memory. | Repeat setup step 6's one-shot GPU check and `ibv_devinfo`; restore the documented device/memory-lock flags. For a kernel registration error, stop and use vendor kernel guidance; never add `--privileged` or change boot options speculatively. |
-| Disk guard or allocation error | Model/image/session data left too little free space. | Run `df -B1 /srv/pico/model /srv/pico/spill`; add capacity or move unrelated data through a reviewed plan. Repeat setup step 6's storage check for a fresh install. Do not shrink the 160 GiB reserve or delete saved sessions. |
+| Disk guard or allocation error | Model/image/session data left too little free space. | Run `df -B1 /srv/pico/model-1214 /srv/pico/spill`; add capacity or move unrelated data through a reviewed plan. Repeat setup step 6's storage check for a fresh install. Do not shrink the 160 GiB reserve or delete saved sessions. |
 | Image request rejected or encoder exits | Unsupported/oversized input, full image queue, or missing encoder assets. | First use [the example PNG](../README.md#7-send-an-image-and-read-the-answer--rank-0-only) and inspect `docker logs --tail 100 pico` on rank 0. Wait for the queue to clear; use the bounded example request. If it still fails, stop and inspect the exact error rather than disabling image validation. |
 | Slow first answer | Input length, other users or cached work affect waiting time. | Run one bounded example request with `curl --max-time` as in the README and inspect active load. Compare against the published first-token caveat, not decode speed alone; do not wipe sessions to force a speed result. |
 

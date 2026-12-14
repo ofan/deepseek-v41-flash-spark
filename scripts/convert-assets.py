@@ -19,6 +19,15 @@ def sha(path):
             h.update(chunk)
     return h.hexdigest()
 
+def verify_1214(ck, pin):
+    for name, expected in pin['metadata_sha256'].items():
+        if sha(ck / name) != expected:
+            raise ValueError('Wrong Flash 1214 metadata: ' + name)
+    # Hash the 48 publisher SHA-256 hex strings in shard order, with no separators.
+    hashes = ''.join(sha(ck / f'model-{i:05d}-of-00048.safetensors') for i in range(1, 49))
+    if hashlib.sha256(hashes.encode('ascii')).hexdigest() != pin['shard_hashes_sha256']:
+        raise ValueError('Flash 1214 checkpoint shard mismatch')
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--checkpoint', type=Path, required=True)
@@ -30,8 +39,11 @@ def main():
     p.add_argument('--reuse', action='store_true',help='Verify existing receipted text assets without rewriting ranks/Engram')
     a = p.parse_args()
     lock = json.loads((ROOT / 'sources.lock.json').read_text())
+    current = a.checkpoint_revision == lock['flash_1214']['model_revision']
+    if current:
+        lock.update(lock['flash_1214'])
     if a.checkpoint_revision != lock['model_revision']:
-        p.error('Checkpoint revision differs from the pinned production revision')
+        p.error('Checkpoint revision is not pinned')
     ck, build, out = a.checkpoint.resolve(), a.build.resolve(), a.output.resolve()
     commands = []
     for rank in range(4):
@@ -41,6 +53,10 @@ def main():
             [str(build/'engram/engram_pack'), str(ck), str(out), str(rank)],
         ]
     commands += [['python3', str(a.source.resolve()/lock['source_directory']/'engine/engram/py/make_hashmap_stdlib.py'), str(ck), str(out/'engram_hashmap.bin')]]
+    if current:
+        commands.append([sys.executable, str(ROOT/'scripts/prepare-vision.py'), '--checkpoint', str(ck),
+                         '--checkpoint-revision', a.checkpoint_revision, '--source', str(a.source.resolve()),
+                         '--output', str(out), '--execute'])
     if a.reuse:
         commands=[c for c in commands if Path(c[0]).name=='dsw_verify']
     if not a.execute:
@@ -53,13 +69,16 @@ def main():
         if not (out/'asset-hashes.json').is_file():p.error('Reuse requires the original authentic conversion receipt')
         prior=json.loads((out/'asset-hashes.json').read_text())
         if (prior.get('model'),prior.get('revision'))!=(lock['model_repository'],lock['model_revision']):p.error('Wrong reused checkpoint provenance')
+        if current and prior.get('sha256', {}).get('vision.safetensors') != lock['vision_pack_sha256']:
+            p.error('Reuse requires the matching Flash 1214 vision pack')
         if prior.get('all_conversion_commands_exit_zero') is not True:p.error('Original conversion was incomplete')
         for name,expected in prior.get('sha256',{}).items():
             if Path(name).name!=name:p.error('Unsafe original asset name')
             if sha(out/name)!=expected:p.error('Reused asset no longer matches its original receipt')
     elif out.exists():
         p.error('Refusing to overwrite an existing output directory')
-    # Revision is operator-supplied provenance, not a substitute for verified HF snapshot acquisition.
+    if current:
+        verify_1214(ck, lock)
     for f in ('config.json', 'tokenizer.json'):
         if not (ck/f).is_file():
             p.error('Required checkpoint metadata is absent')

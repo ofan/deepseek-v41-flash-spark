@@ -1,13 +1,32 @@
-# Pico engine benchmarks on four DGX Sparks
+# Flash Spark engine benchmarks on four DGX Sparks
 
-The throughput tests below used **Flash 1017** on four GB10 GPUs. The reference
-builds differ from the [public Docker image](build.md), whose four-rank GPU
-qualification is pending. The [Flash 1214 test](#flash-1214-startup) recorded
-startup, not comparable throughput.
+The current setup targets **Flash 1214**. The saved runs cover **1214 startup** and
+**1017 prefill and output** on four GB10 GPUs. These reference builds differ from
+the [public runtime](build.md), whose four-rank GPU qualification is pending.
+
+## Flash 1214 startup
+
+On December 14, 2026, the reference engine loaded [Flash 1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/tree/8108c1f477ea07125394e8be834696f6f9b13cfe)
+on four GB10s with GLP-39 at 0.75 and a matching 1214 vision pack. Each worker
+loaded **72.38 GiB** of weights. Rank 0 also loaded **266 vision tensors in
+6.6 seconds** and reported **0.95 GiB** allocated by the CUDA encoder. These are
+startup measurements from one run, not image latency or token throughput.
+
+| Rank | Ring connected | Weight load | Load rate | Ready after launch |
+|---:|---:|---:|---:|---:|
+| 0 | 0.9 s | 14.3 s | 5.45 GB/s | 20 s |
+| 1 | 1.7 s | 14.4 s | 5.39 GB/s | 21 s |
+| 2 | 1.7 s | 14.5 s | 5.37 GB/s | 21 s |
+| 3 | 1.5 s | 16.3 s | 4.75 GB/s | 20 s |
+
+The [engine](../vendor/engine/ds41f-4xgx10-switchless/engine/server/main.cpp)
+reports ring connection and readiness relative to each worker’s start. Weight
+load is a duration within that interval. The short requests sent afterward
+went through a proxy, so they cannot supply comparable prefill or decode rates.
 
 ## Cold prefill and single-stream output (2026-12-14)
 
-| Pico engine timing | First run | Repeat after restart |
+| Flash 1017 engine timing | First run | Repeat after restart |
 |---|---:|---:|
 | 32,734 input tokens, no cache reuse | **10,042 tokens/s** (3.260 s) | **9,999 tokens/s** (3.274 s) |
 | Counting, median output rate | **170.8 tokens/s** | **169.6 tokens/s** |
@@ -65,7 +84,7 @@ It used different prompts and timing boundaries from the November 13 test.
 
 ## GPU temperatures under load
 
-A separate November 6 Pico test ran 28 long-context retrieval requests, including
+A separate November 6 test ran 28 long-context retrieval requests, including
 16 concurrent prompts of nearly 1M tokens each. Across all four GPUs the median
 was **81 °C** and the highest reading was **86 °C**. Peak readings by rank were
 **86 / 85 / 85 / 85 °C**. These are GPU sensor samples, not CPU or ambient readings.
@@ -75,25 +94,6 @@ The calculation uses all 97 samples labeled `during` on each GPU (388 readings,
 cache experiment used a different build and did not qualify its enlarged cache.
 Neither the November 13 throughput run nor the December 14 startup run recorded
 comparable temperatures. There is no matched uncapped run to quantify cooling gains.
-
-## Flash 1214 startup
-
-On December 14, 2026, Pico loaded [Flash 1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/tree/8108c1f477ea07125394e8be834696f6f9b13cfe)
-on four GB10s with GLP-39 at 0.75 and a matching 1214 vision pack. Each worker
-loaded **72.38 GiB** of weights. These are the engine’s own measurements from
-one startup, not request latencies or a throughput benchmark.
-
-| Rank | Ring connected | Weight load | Load rate | Ready after launch |
-|---:|---:|---:|---:|---:|
-| 0 | 0.9 s | 14.3 s | 5.45 GB/s | 20 s |
-| 1 | 1.7 s | 14.4 s | 5.39 GB/s | 21 s |
-| 2 | 1.7 s | 14.5 s | 5.37 GB/s | 21 s |
-| 3 | 1.5 s | 16.3 s | 4.75 GB/s | 20 s |
-
-The [engine](../vendor/engine/ds41f-4xgx10-switchless/engine/server/main.cpp)
-reports ring connection and readiness relative to each worker’s start. Weight
-load is a duration within that interval. The short requests sent afterward
-went through a proxy, so they cannot supply comparable prefill or decode rates.
 
 ## November 13 decode methodology
 
@@ -307,7 +307,7 @@ exactly after each window, and verify a real pinned-model completion.
 ### HLE reference only
 
 The [1017 model card](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/blob/main/README.md)
-reports these scores for the model, not the Pico engine:
+reports these scores for the model, not the inference engine:
 
 | Benchmark | Official score (%) |
 |---|---:|

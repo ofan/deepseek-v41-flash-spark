@@ -3,6 +3,18 @@
   "engine_commit": "b7c3eb5b12a030725bfb0186d27065bc6e376685",
   "frontend_commit": "b7c3eb5b12a030725bfb0186d27065bc6e376685",
   "source_directory": "ds41f-4xgx10-switchless",
+  "flash_1214": {
+    "model_repository": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+    "model_revision": "8108c1f477ea07125394e8be834696f6f9b13cfe",
+    "shard_hashes_sha256": "dc8e0edff89e140fbebad205e9748d95a5427739c10d664f660ecccb34462ab1",
+    "metadata_sha256": {
+      "model.safetensors.index.json": "defec104573adef334cdd62afa003f4b939dbfdd5b027c1b429b040a6972e05e",
+      "config.json": "8be45ce0476004a3f529fd896115a4a2e800a129ad2d3ec05b16050f52e21879",
+      "inference/config.json": "2e84f45cf1dac8c7fcbb200e96667d4b913275690668ed496f24c7747207a809",
+      "tokenizer.json": "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b"
+    },
+    "vision_pack_sha256": "965de112a1e790fa4d4f5371083339d91c684dfd3cf8f76e9759934684436f04"
+  },
   "model_repository": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
   "model_revision": "1bae0e1088993b9b82de08f59de5be5a34e42170",
   "engine_binary_sha256": "9b4aadf1ed5a5890d5e201d1f304be4a5461657d54eddf7df8b0f21882f45659",

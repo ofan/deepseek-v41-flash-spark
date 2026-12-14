@@ -1,6 +1,6 @@
 # GLP-39 runtime steering (ON by default)
 
-GLP-39 is the recipe’s *uncensored* preset. It aims to reduce refusals at runtime
+GLP-39 is Flash Spark’s *uncensored* preset. It aims to reduce refusals at runtime
 without rewriting or duplicating the model weights. A response can still be a
 refusal. You can use native vision with either setting.
 
@@ -11,6 +11,10 @@ refusal. You can use native vision with either setting.
 
 Use the same choice on every rank. The [first-install helper](setup-spark.md#pull-and-run-on-a-prepared-ring)
 passes the mode explicitly because the published image predates the new default.
+
+The vector was published for **1017**. The [1214 reference run](benchmarks.md#flash-1214-startup)
+loaded it at the same strength. That confirms startup, not the effect on refusals
+or answer quality with 1214.
 
 ## How it works
 
@@ -49,7 +53,7 @@ The tested full-file SHA256 is `9c66d47701e0ceb42c33906f2d3789c0f1f16b21e7d97185
 
 ## Recorded validation, not fresh recipe validation
 
-`docs/operations/evidence/pico-glp-upstream-prepare-20261107/README.md` records **0 reference-arithmetic differences** over 798,720 folded values and 156 dot rows. The current vision qualification at homeinfra `cf6e8b67c`, `docs/operations/evidence/pico-image-support-20261111/retrial-spark-only/REPORT.md`, records **9/9 OFF + 9/9 alpha-zero** bit-identical identity (including the 1M needle) and **88/88 image QA with steering OFF + 88/88 with GLP-39**. Native image support and steering are independent switches. The current in-repo launcher enables vision and GLP-39 steering by default. Image-bearing histories are intentionally uncached; changing the steering configuration is not an image-prefix cache feature.
+`docs/operations/evidence/pico-glp-upstream-prepare-20261107/README.md` records **0 reference-arithmetic differences** over 798,720 folded values and 156 dot rows. The 1017 vision qualification at homeinfra `cf6e8b67c`, `docs/operations/evidence/pico-image-support-20261111/retrial-spark-only/REPORT.md`, records **9/9 OFF + 9/9 alpha-zero** bit-identical identity (including the 1M needle) and **88/88 image QA with steering OFF + 88/88 with GLP-39**. Native image support and steering are independent switches. The current in-repo launcher enables vision and GLP-39 steering by default. Image-bearing histories are intentionally uncached; changing the steering configuration is not an image-prefix cache feature.
 
 The immutable published distribution candidate predates this default change: its
 embedded supervisor defaults to OFF if the flag is omitted. It contains the authentic

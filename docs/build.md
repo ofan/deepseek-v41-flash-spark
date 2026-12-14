@@ -1,14 +1,28 @@
-# Build from the included implementation
+# Build Flash Spark
 
-This recipe pins **DeepSeek-V4.1-Flash-1017**. The [1214 startup test](benchmarks.md#flash-1214-startup)
-used a different checkpoint and vision pack. The public image and bundled vision
-extractor target 1017; changing only the download URL would mix model revisions.
+**Flash 1214** is the current install target. Use the [four-Spark setup guide](setup-spark.md#prerequisites)
+for the supported preparation sequence. The public image is a runtime base, not a
+1214 checkpoint. Its embedded vision pack belongs to 1017.
+
+## How the 1214 install works
+
+- [Step 4](setup-spark.md#4-build-converters-and-prepare-verified-model-files--build-host-only) uses the `flash_1214` pins in [sources.lock.json](../sources.lock.json).
+  The converter checks the metadata and all 48 publisher shard hashes, converts and
+  verifies the four ranks, then packs the 266 vision tensors from the local snapshot.
+  `shard_hashes_sha256` hashes the concatenated lowercase SHA-256 hex strings in shard order, without separators.
+- [Step 5](setup-spark.md#5-complete-the-fleet-file-and-copy-only-each-ranks-assets--build-host) copies each worker’s files and the conversion receipt to `model-1214`.
+  Only rank 0 needs the vision pack. Its SHA-256 must match the [1214 reference run](benchmarks.md#flash-1214-startup).
+- `spark.py pull` reads the pinned image’s profile, preserves its binary, GLP-39,
+  vision code and index checks, and pins the new pack in both vision hash fields.
+  `spark.py run` checks that profile again before mounting it and the assets read-only.
+  The frontend uses `--encoding 1017` as in the reference run. This is the chat
+  format, not the weights. It does not implement all 1214 template changes.
 
 ## Choose a route
 
-1. **Run the public runtime:** [prepare the four hosts and text assets](setup-spark.md#prerequisites), then [pull and run](setup-spark.md#pull-and-run-on-a-prepared-ring).
+1. **Run Flash 1214:** [prepare the four hosts and local assets](setup-spark.md#prerequisites), then [pull and run](setup-spark.md#pull-and-run-on-a-prepared-ring).
    No engine download or private artifact is needed.
-2. **Rebuild from source:** use `vendor/engine/`, compile on an off-serving ARM64
+2. **Rebuild the legacy 1017 all-in-one image:** use `vendor/engine/`, compile on an off-serving ARM64
    CUDA13 host, prepare model/vision assets and assemble a **new unqualified image**.
    Source, base and patch series are in this repository. Native dependencies and
    publisher model assets are still external inputs, not vendored binaries.
@@ -57,6 +71,14 @@ the documented native ARM64 route unless you supply and qualify your own toolcha
 
 ## Prepare the text assets
 
+For **1214**, follow [setup step 4](setup-spark.md#4-build-converters-and-prepare-verified-model-files--build-host-only).
+For either revision, `--reuse --execute` rechecks existing assets against the original
+receipt and reruns the rank verifiers without rewriting the weights.
+
+**Legacy 1017 only:** The following download, vision extraction and all-in-one
+image instructions reproduce the original release layout. Use a separate clean
+checkout. Do not combine these assets with a 1214 install.
+
 On the separate build/conversion host, acquire the official checkpoint. No weights
 are downloaded implicitly by build scripts. Use the publisher's Hugging Face CLI and
 honor its acquisition/license terms:
@@ -99,7 +121,7 @@ Never discard existing verified assets just to rerun this recipe.
 
 ## Vision and optional steering assets
 
-For **running the published image**, these are already packaged; no extra download
+For **legacy 1017**, these are already packaged; no extra download
 is needed. To extract packaged runtime assets without starting a container:
 
 ```sh

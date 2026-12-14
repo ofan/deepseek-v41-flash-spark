@@ -1,37 +1,41 @@
-# DeepSeek V4.1 Flash on four DGX Sparks
+# ![Flash Spark — DeepSeek V4.1 Flash inference engine on four DGX Sparks](docs/assets/flash-spark.svg)
+
+**Flash Spark** is a custom inference engine built specifically for **[DeepSeek V4.1 Flash 1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/tree/8108c1f477ea07125394e8be834696f6f9b13cfe)** on four DGX Sparks.
 
 ## Engine performance
 
-[Pico](https://github.com/Picom-code/pico-dgx-ds4) reference setup: **4 × GB10 · Flash 1017 · GLP-39**
+**Flash 1214 startup:** Each worker loaded **72.38 GiB** of weights and was [ready in 20–21 seconds](docs/benchmarks.md#flash-1214-startup).
 
-- **Prefill: 10,042 tokens/s.** The engine read a fresh 32K prompt in **3.26 seconds**. In a separate long-context test, a **1,047,987-token** prompt took about **122 seconds** to first token (8,598 tokens/s).
-- **Output: 73.2 tokens/s** for a single code stream, **320.5 tokens/s** across 16. A simpler single-stream counting test reached **170.8 tokens/s** (median of three).
+**Prefill and output** · 4 × GB10 · GLP-39 · 1017 reference runs
+
+- **10,042 tokens/s prefill.** A fresh 32K prompt took **3.26 seconds**. At 1M tokens, time to first token was **about 122 seconds** (8,598 tokens/s).
+- **73.2 tokens/s output** for one code stream, **320.5 tokens/s** across 16. A predictable counting task reached **170.8 tokens/s** on one stream.
 
 | Output (tokens/s) | 1 stream | 4 streams | 8 streams | 16 streams |
 |---|---:|---:|---:|---:|
 | Prose | **72.3** | 107.2 | 156.1 | **236.4** |
 | Code | **73.2** | 161.5 | 261.5 | **320.5** |
 
-Going from one stream to 16 increased total output **4.4× for code** and
-**3.3× for prose**. These rates exclude the wait for the first token.
-[Benchmarks and end-to-end latency](docs/benchmarks.md)
+From 1 to 16 streams, aggregate output rose **4.4× for code** and **3.3× for prose**.
+These rates exclude the wait for the first token.
+[See time to first token and end-to-end rates](docs/benchmarks.md#fresh-decode-battery-2026-11-13).
 
 ## One local API for text and images
 
-Point your chat or coding client at one OpenAI-compatible endpoint. The four
-Sparks share a single model with **1,048,576 tokens of context** and **16 request slots**.
+Connect your chat or coding client to one OpenAI-compatible endpoint with
+**1,048,576 tokens of context** and **16 request slots**.
 
 - **[GLP-39 steering](docs/steering.md)** is on by default. The *uncensored* preset aims to reduce refusals without changing the weights. Choose `--steering off` for stock behavior.
-- **[Native vision](docs/setup-spark.md#vision-and-session-notes)** lets you ask about a screenshot or diagram in the same chat. The reference build answered **88/88 image requests** correctly across six test images, both with and without steering.
+- **[Native vision](docs/setup-spark.md#vision-and-session-notes)** lets you ask about screenshots and diagrams in the same conversation. Rank 0 loaded the 1214 vision encoder [in 6.6 seconds](docs/benchmarks.md#flash-1214-startup).
 
 ## Four Sparks, no network switch
 
-**4 × NVIDIA DGX Spark / GB10**, 128 GB each. Cable the machines directly in a
-**0 → 1 → 2 → 3 → 0** ring. Pico splits the work across all four GPUs. Each
-Spark exchanges results with its two neighbors over RoCE. Rank 0 serves the
+**4 × NVIDIA DGX Spark / GB10**, 128 GB each. Connect them in a
+**0 → 1 → 2 → 3 → 0** ring. The engine splits each request across all four GPUs.
+Each Spark exchanges results with its two neighbors over RoCE. Rank 0 serves the
 API and encodes images.
 
-- **CPU:** The launcher sets no CPU quota. Pico pins a thread to a core so it can relay GPU traffic without waiting for the core to wake on each exchange.
+- **CPU:** No CPU quota. The engine pins a communication thread to a core so the GPUs don’t wait for it to wake up between transfers.
 - **GPU:** The November benchmarks used a **2,200 MHz** graphics clock ceiling to manage power and heat during long prompts. The launcher leaves your clocks alone.
 - **Under load:** A separate long-context run recorded **81 °C median, 86 °C peak** across four GPUs. [Setup, cooling and measurements](docs/setup-spark.md#cpu-gpu-and-cooling)
 
@@ -39,15 +43,14 @@ API and encodes images.
 
 Use an idle ring on a trusted network. Port **8888** has no authentication or TLS.
 
-1. **[Install once](docs/setup-spark.md#prerequisites).** Follow steps 1–5 to set up Docker and the ring, then convert and copy the Flash 1017 weights. The public image includes vision and GLP-39, not the text weights.
-2. **Pull the image** on each Spark: `cd /srv/pico/recipe && ./scripts/spark.py pull`. Wait for all four to finish.
+1. **[Install once](docs/setup-spark.md#prerequisites).** Set up Docker and the ring, then prepare the Flash 1214 weights and matching vision pack (steps 1–5).
+2. **Pull the image** on each Spark: `cd /srv/pico/recipe && ./scripts/spark.py pull`. Confirm `Selected Flash 1214`, matching profile hashes and `pull verified` on all four.
 3. **Run** `./scripts/spark.py run` in all four terminals within 120 seconds. After **all four** ring tests pass, type `run` in each terminal to start serving.
 
 On rank 0, [test text and image requests](#5-wait-for-readiness--rank-0-only).
 Connect your client to `http://<rank-0-host>:8888/v1` with model `deepseek-v4.1-flash`.
 
-The public **1017** image differs from the benchmark build. Its four-rank GPU qualification is pending.
-In the [Flash 1214 test](docs/benchmarks.md#flash-1214-startup), all four workers were ready in **20–21 seconds**. No comparable 1214 throughput was recorded.
+The [public image with 1214 assets](docs/build.md#how-the-1214-install-works) differs from the reference build. Four-rank GPU qualification is pending.
 
 [Setup guide](docs/setup-spark.md) · [Troubleshooting](docs/setup-spark.md#troubleshooting) · [Build from source](docs/build.md)
 
@@ -65,18 +68,18 @@ after checking the [prerequisites](docs/setup-spark.md#prerequisites).
 **Verify:** all four Sparks report `aarch64`, the selected links show `ACTIVE` /
 `LINK_UP`, and the large-packet tests show zero loss.
 
-### 2. Prepare and copy the text model files
+### 2. Prepare and copy the text and vision weights
 
-The public image includes the vision files and GLP-39 vector. **It does not contain the text rank files**,
+The public image includes the GLP-39 vector and a legacy vision pack. **It does not contain the text rank files**,
 Engram shards or tokenizer. Use [setup steps 4–5](docs/setup-spark.md#4-build-converters-and-prepare-verified-model-files--build-host-only)
-to convert the pinned 1017 checkpoint and copy each rank’s files.
+to convert the pinned 1214 checkpoint and copy each rank’s files, including the 1214 vision pack on rank 0.
 
 **Verify:** every checksum in the step 5 copy log ends in `OK`.
 
 ### 3. Pull the exact image and test the ring
 
 Use the [pull and ring checks in steps 6–7](docs/setup-spark.md#6-pull-and-verify-the-runtime--every-spark).
-The `docker pull` command pins this ARM64 image:
+The helper runs `docker pull` with this exact ARM64 image:
 
 `ghcr.io/ofan/deepseek-v41-flash-spark-public:2026.11.11-native-vision-sanitized-candidate-r4@sha256:bc042a4b33f56d8cbfcfac6f642f3ecf1f59c42ee7a9c26fed81fdfbae3bc979`
 
@@ -95,14 +98,21 @@ set -euo pipefail
 IMAGE=$(cat /srv/pico/image.ref)
 RANK=$(cat /srv/pico/rank)
 case "$RANK" in 0|1|2|3) ;; *) echo 'STOP: invalid rank' >&2; exit 1;; esac
-test -s /srv/pico/model/SHA256SUMS
+test -s /srv/pico/model-1214/SHA256SUMS
+test -s /srv/pico/profile-1214.json
+VISION=()
+if [ "$RANK" = 0 ]; then
+  VISION=(--mount type=bind,src=/srv/pico/model-1214/vision.safetensors,dst=/opt/package/vision/vision.safetensors,readonly)
+fi
 if docker container inspect pico >/dev/null 2>&1; then
   echo 'STOP: container pico already exists; use the stop/rollback instructions' >&2
   exit 1
 fi
 docker run -d --name pico --network host --gpus all \
   --device /dev/infiniband --ulimit memlock=-1:-1 --cap-add IPC_LOCK \
-  --mount type=bind,src=/srv/pico/model,dst=/opt/package/model,readonly \
+  --mount type=bind,src=/srv/pico/model-1214,dst=/opt/package/model,readonly \
+  --mount type=bind,src=/srv/pico/profile-1214.json,dst=/opt/package/profile.json,readonly \
+  "${VISION[@]}" \
   --mount type=bind,src=/srv/pico/fleet.conf,dst=/etc/pico/fleet.conf,readonly \
   --mount type=bind,src=/srv/pico/spill,dst=/var/lib/pico \
   --tmpfs /run/pico:rw,nosuid,nodev,size=64m \
@@ -287,4 +297,4 @@ not a deployed production change. No recipe quality score or point delta is clai
 
 </details>
 
-Unofficial project · [MIT license](LICENSE) · [Credits and notices](NOTICE)
+Unofficial project · Based on [Pico](https://github.com/Picom-code/pico-dgx-ds4) · [MIT license](LICENSE) · [Credits and notices](NOTICE)

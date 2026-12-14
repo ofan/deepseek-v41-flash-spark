@@ -1,4 +1,4 @@
-Unofficial DeepSeek-V4.1-Flash Spark recipe
+Flash Spark — unofficial DeepSeek-V4.1-Flash inference engine
 
 This package is not affiliated with DeepSeek. No endorsement is implied.
 
@@ -10,8 +10,11 @@ Pinned production engine: b7c3eb5b12a030725bfb0186d27065bc6e376685
 The complete engine MIT notice is preserved in licenses/ENGINE-MIT.txt.
 Preserve the upstream tree's NOTICE and all third-party notices in a built image.
 
-Model and native vision tower/aligner: DeepSeek, DeepSeek-V4.1-Flash-1017, Copyright (c) 2023 DeepSeek,
-MIT (code and model weights). Source:
+Model and native vision tower/aligner: DeepSeek, Copyright (c) 2023 DeepSeek,
+MIT (code and model weights). Current install:
+https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214
+Revision: 8108c1f477ea07125394e8be834696f6f9b13cfe
+Legacy checkpoint and base image vision pack:
 https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017
 Revision: 1bae0e1088993b9b82de08f59de5be5a34e42170
 The publisher's complete MIT notice is preserved in licenses/MODEL-MIT.txt.
