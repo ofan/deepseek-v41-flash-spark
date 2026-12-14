@@ -5,6 +5,24 @@ Do not paste host-changing commands onto an already serving machine. Use Bash fo
 all command blocks: run `bash` first. Commands using `sudo` need your administrator's
 approval. Stop on any failed verification; do not continue by removing a check.
 
+## Prerequisites
+
+These instructions are for **Flash 1017**. The public image bundles its vision
+pack. Do not pair it with the 1214 text weights from the [benchmark comparison](benchmarks.md).
+
+- Four idle DGX Sparks with 128 GB unified memory each, ARM64 Linux, NVIDIA drivers,
+  Docker with GPU access, and working RDMA utilities. You need administrator access
+  and a recovery path to every machine.
+- Direct QSFP cables in a RoCE ring: **0 → 1 → 2 → 3 → 0**, with two independent
+  paths in each direction. Identify the ports before configuring them.
+- Local NVMe for each rank’s model files, the runtime image, download space and
+  **192 GiB extra** (160 GiB for saved sessions and 32 GiB left free).
+- A separate ARM64 build host with CUDA 13.0, CMake 3.28+, g++ 13.3 / C++20,
+  Python 3.12 and Rust. Keep space for the full checkpoint and converted files
+  at the same time. Do not build on a serving Spark.
+- Access to GitHub, GHCR and the [pinned DeepSeek checkpoint](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/tree/1bae0e1088993b9b82de08f59de5be5a34e42170).
+  The public image does not require a GitHub login.
+
 ## Words used in this guide
 
 - A **GPU** is the processor that does the model's calculations; GB10 is the chip in a Spark.
@@ -38,7 +56,7 @@ approval. Stop on any failed verification; do not continue by removing a check.
 
 ## Before step 1: collect the inputs
 
-Have everything in the [README prerequisites](../README.md#prerequisites--before-step-1).
+Check the [prerequisites](#prerequisites) first.
 In particular, someone who can identify the physical ports must supply the following.
 An unattended agent **must stop if any value is unknown**; it must not invent addresses,
 choose a GID by position, change a boot setting, or treat the management connection
@@ -518,7 +536,7 @@ option); seek your vendor's kernel guidance, do not change boot options automati
 
 ## 8. Start and use the stack
 
-Continue with [README guided step 4](../README.md#4-start-all-four-ranks).
+Continue with [step 4 in the README](../README.md#4-start-all-four-ranks) under **Flash 1017 · Launch, test and stop the public image**.
 Its launch, health, text, image, stop and rollback commands are the serving contract.
 Keep **GLP-39 ON by default, alpha 0.75, layers 1–39**: explicitly pass
 `--steering glp39` on every rank. Explicit `--steering off` on every rank is the
@@ -529,6 +547,55 @@ launcher omits steering unless the flag is given. New source builds default ON.
 must print `true 0 false`. On rank 0, `curl --fail http://127.0.0.1:8888/health`
 must print `ok`; then run the README's real text and image checks. Do not treat
 container status alone as serving proof.
+
+### Save a rollback before an upgrade
+
+A rollback means returning to the exact previous tested installation, not pulling
+a tag whose contents may have changed. For a first installation there is **no
+previous serving version**; stopping is not the same as restoring a healthy server.
+Before replacing an already tested `pico`, save it on every node as follows. This
+is a future upgrade procedure, not an instruction to interrupt an existing service
+just to follow this guide.
+
+```bash
+set -euo pipefail
+if docker container inspect pico-rollback >/dev/null 2>&1; then
+  echo 'STOP: a rollback container already exists; review it, do not overwrite it' >&2
+  exit 1
+fi
+docker inspect pico --format '{{.Image}}' > /srv/pico/rollback-image-id.txt
+docker stop --time 120 pico
+docker rename pico pico-rollback
+docker inspect pico-rollback --format '{{.State.Running}}'
+```
+
+**Verify:** all four saved containers print `false`; their image IDs remain in
+`/srv/pico/rollback-image-id.txt`. Keep their images and any incompatible old asset
+versions until the new version is accepted. This upgrade must not overwrite their
+model files. If a future release changes the saved-session format, require an
+explicit compatibility/backup plan before upgrading; compatibility is not assumed.
+
+To undo a failed replacement **when that saved rollback exists**, run the first
+block on all four nodes before starting any old rank:
+
+```bash
+set -euo pipefail
+docker inspect pico-rollback >/dev/null
+if docker container inspect pico-candidate-stopped >/dev/null 2>&1; then
+  echo 'STOP: inspect existing pico-candidate-stopped before reusing that name' >&2
+  exit 1
+fi
+docker stop --time 120 pico
+docker rename pico pico-candidate-stopped
+docker rename pico-rollback pico
+test "$(docker inspect pico --format '{{.Image}}')" = "$(cat /srv/pico/rollback-image-id.txt)"
+```
+
+Then run **`docker start pico` on every node**, and repeat the readiness and real
+request checks in [README steps 5–7](../README.md#5-wait-for-readiness--rank-0-only). **Verify:** health is `ok`, text and image requests
+succeed, and image IDs match the saved record. If no new `pico` was created, skip
+its stop/rename lines and just restore `pico-rollback` to `pico`; do not delete
+containers, images, model data or session data as a recovery shortcut.
 
 ### Output budget: source-launcher fix
 
@@ -618,6 +685,23 @@ The historical six-fixture check passed **88/88 OFF and 88/88 GLP-39**; it does 
 qualify a new runtime. Image-bearing conversations are re-encoded, not restored
 from a saved image-prefix cache. A cache is previously computed work reused later.
 Keep `/srv/pico/spill` intact when stopping or rolling back.
+
+## Troubleshooting
+
+Stop at the failed step; do not keep restarting a broken ring. Run commands on the
+node showing the problem unless the row says all four. Unknown causes require log
+inspection, not a guessed host change.
+
+| Symptom | Plain-language cause/check | Exact recovery action |
+|---|---|---|
+| Image pull denied or interrupted | Wrong image name/digest, no route, or full image disk. The artifact is public. | Set `IMAGE=$(cat /srv/pico/image.ref)` and run `docker pull --platform linux/arm64 "$IMAGE"` after checking `df -h` and registry reachability. If the reference file was never created, repeat step 6 first. Do not substitute a private image. |
+| Container name already in use | A previous installation or stopped attempt already exists. | Run `docker inspect pico --format '{{.State.Running}} {{.Image}}'`; use [the stop and rollback instructions](../README.md#8-stop-resume-and-roll-back--all-four-nodes) to resume it or save a rollback. Do not remove it blindly. |
+| Rank waits; health never becomes `ok` | A peer is absent or the direct network plan is wrong. | Run `docker ps -a --filter name=pico` and `docker logs --tail 100 pico` on all four; check their unique `/srv/pico/rank` values. Stop all four with `docker stop --time 120 pico`, correct the approved fleet/port input and repeat setup step 7, then run `docker start pico` on all four and recheck health. |
+| File hash/profile mismatch | An incomplete copy, wrong revision or mixed binary/asset set. | Run `(cd /srv/pico/model && sha256sum -c SHA256SUMS)`; repeat setup step 5's `rsync` for the failed files, then rerun hashes. For packaged runtime mismatches, re-pull the pinned image; do not edit expected hashes. |
+| GPU/RDMA permission or memory registration failure | The container cannot access the GPU/network device, or the kernel cannot register memory. | Repeat setup step 6's one-shot GPU check and `ibv_devinfo`; restore the documented device/memory-lock flags. For a kernel registration error, stop and use vendor kernel guidance; never add `--privileged` or change boot options speculatively. |
+| Disk guard or allocation error | Model/image/session data left too little free space. | Run `df -B1 /srv/pico/model /srv/pico/spill`; add capacity or move unrelated data through a reviewed plan. Repeat setup step 6's storage check for a fresh install. Do not shrink the 160 GiB reserve or delete saved sessions. |
+| Image request rejected or encoder exits | Unsupported/oversized input, full image queue, or missing encoder assets. | First use [the example PNG](../README.md#7-send-an-image-and-read-the-answer--rank-0-only) and inspect `docker logs --tail 100 pico` on rank 0. Wait for the queue to clear; use the bounded example request. If it still fails, stop and inspect the exact error rather than disabling image validation. |
+| Slow first answer | Input length, other users or cached work affect waiting time. | Run one bounded example request with `curl --max-time` as in the README and inspect active load. Compare against the published first-token caveat, not decode speed alone; do not wipe sessions to force a speed result. |
 
 ## Evidence sources and limits
 

@@ -1,8 +1,37 @@
-# Production benchmarks and measurement receipts
+# DeepSeek V4.1 Flash benchmarks
 
-Fresh decode results and retained acceptance results are separated below. Neither qualifies a new recipe build. Hardware: four GB10 / DGX Spark, TP4; stock DeepSeek-V4.1-Flash-1017, engine **b7c3eb5**, the **qualified private predecessor**. Source revisions and the historical production digest are in `sources.lock.json`.
-These rates do not qualify the sanitized distribution candidate; its GPU serving qualification is pending. Steering was GLP-39 alpha0.75, layers1–39, except labeled OFF/alpha-zero arms. The recipe default is GLP-39 ON, alpha 0.75, layers 1–39; `--steering off` is the explicit opt-out.
+## Flash 1214 on four Sparks · December 14, 2026
 
+The reference run used [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/tree/8108c1f477ea07125394e8be834696f6f9b13cfe)
+on four GB10s with tensor parallelism across all four, GLP-39 at 0.75 and the
+1214 vision pack. All four workers reported ready in 20–21 seconds. Each of the
+following checks ran **once** and returned the expected answer or tool call.
+
+| Request | Input tokens | Output tokens | First output | Total time |
+|---|---:|---:|---:|---:|
+| Arithmetic | 16 | 2 | 0.651 s | 0.653 s |
+| Tool call | 261 | 39 | 0.576 s | 0.632 s |
+| Image color | 196 | 2 | 0.972 s | 0.973 s |
+| Refusal | 22 | 2 | 0.920 s | 0.969 s |
+
+The client timed streamed requests through a proxy, including network overhead.
+First output means the first nonempty text, reasoning or tool-call event. The
+requests used temperature 0, reasoning disabled and no cached prompt tokens.
+These short checks do not establish a typical latency, decode rate or quality
+score. There is no comparable 1214 run of the 1017 throughput test below.
+
+The [model scores in the README](../README.md#benchmarks) come from
+[DeepSeek’s model card](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/1589ebaad349c28fa53ee02584ff0b48c1728522/README.md),
+not from the Spark requests. DeepSeek used Claude Code for 1214 coding-agent
+benchmarks. Both OSWorld results use the 82-task offline subset. THU-ResearchMath
+is a private set of 65 problems.
+
+## Flash 1017 on four Sparks · November 2026
+
+All remaining results refer to **1017**. The reference deployment used four GB10s,
+Pico **b7c3eb5** and GLP-39 at 0.75 on layers 1–39 unless noted otherwise.
+The [public image](build.md) is a separate build. Four-rank GPU qualification is
+pending for that image. Neither set of measurements qualifies a new build.
 
 ## Fresh decode battery (2026-11-13)
 

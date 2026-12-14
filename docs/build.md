@@ -1,5 +1,9 @@
 # Build from the included implementation
 
+This recipe pins **DeepSeek-V4.1-Flash-1017**. The [1214 reference run](benchmarks.md)
+used a different checkpoint and vision pack. The public image and bundled vision
+extractor target 1017; changing only the download URL would mix model revisions.
+
 ## Choose a route
 
 1. **Run the public runtime:** prepare verified text assets, then follow the README.
