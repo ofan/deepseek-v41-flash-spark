@@ -1,4 +1,4 @@
-# ![Flash Spark — DeepSeek V4.1 Flash inference engine on four DGX Sparks](docs/assets/flash-spark.svg)
+# ![Flash Spark — DeepSeek V4.1 Flash 1214 on four DGX Sparks, 1M context. Flash 1017 reference: 10,042 tokens/s for 32K prefill, 73.2 for one code stream and 320.5 total for 16.](docs/assets/flash-spark.svg)
 
 **Flash Spark** is a custom inference engine built specifically for **[DeepSeek V4.1 Flash 1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/tree/8108c1f477ea07125394e8be834696f6f9b13cfe)** on four DGX Sparks.
 

@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1120 204" width="1120" height="204" role="img" aria-labelledby="title desc">
-  <title id="title">Flash Spark — DeepSeek V4.1 Flash on four DGX Sparks</title>
-  <desc id="desc">A white and orange angular wordmark beside four directly cabled Spark computers forming a closed ring.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1120 354" width="1120" height="354" role="img" aria-labelledby="title desc">
+  <title id="title">Flash Spark — DeepSeek V4.1 Flash 1214 on four DGX Sparks</title>
+  <desc id="desc">Four DGX Sparks in a switchless ring, with a 1M-token context window. Flash 1017 reference benchmarks in tokens per second: 10,042 for 32K prefill, 73.2 for one code output stream and 320.5 total for 16 code output streams.</desc>
   <defs>
     <linearGradient id="sky" x2="1" y2="0">
       <stop stop-color="#0c1520"/><stop offset=".65" stop-color="#101b29"/><stop offset="1" stop-color="#172736"/>
@@ -34,7 +34,7 @@
     <path id="R" fill-rule="evenodd" d="M0 0h48l12 12v25L48 49l16 27H43L28 50H18v26H0ZM18 16v18h24V16Z"/>
     <path id="K" d="M0 0h18v30h8L43 0h21L41 37l24 39H43L26 46h-8v30H0Z"/>
   </defs>
-  <rect width="1120" height="204" rx="12" fill="url(#sky)"/>
+  <rect width="1120" height="354" rx="12" fill="url(#sky)"/>
   <path fill="url(#board)" mask="url(#mesh)" d="M585 0h535v204H585z"/>
   <g transform="translate(53 43) skewX(-9)">
     <g fill="#f3f8ff">
@@ -46,7 +46,7 @@
       <use xlink:href="#R" x="570"/><use xlink:href="#K" x="641"/>
     </g>
   </g>
-  <text x="41" y="164" font-family="'DejaVu Sans Mono', Consolas, monospace" font-size="27" font-weight="bold" letter-spacing="1.6" fill="#c5d5e6">DeepSeek V4.1 Flash<tspan x="409" fill="#ff863e">//</tspan><tspan x="477">4 × DGX Spark</tspan></text>
+  <text x="41" y="164" font-family="'DejaVu Sans Mono', Consolas, monospace" font-size="23" font-weight="bold" fill="#c5d5e6">DeepSeek V4.1 Flash 1214<tspan x="386" fill="#ff863e">/</tspan><tspan x="412">4× DGX Spark</tspan><tspan x="591" fill="#ff863e">/</tspan><tspan x="617">1M context</tspan></text>
   <g transform="translate(931 101)">
     <path d="M-121 0 0-61 121 0 0 61Z" fill="none" stroke="#0b1523" stroke-width="14"/>
     <path d="M-121 0 0-61 121 0 0 61Z" fill="none" stroke="#ff833d" stroke-width="7"/>
@@ -55,5 +55,22 @@
     <use xlink:href="#spark" y="-61"/><use xlink:href="#spark" x="121"/>
     <use xlink:href="#spark" x="-121"/><use xlink:href="#spark" y="61"/>
     <path fill="#ff863e" d="M-1-20h14L3-4h11L-9 21l5-17h-10Z"/>
+  </g>
+  <path fill="#09121e" d="M0 206h1120v136q0 12-12 12H12q-12 0-12-12Z"/>
+  <path stroke="#54708a" stroke-width="2" d="M42 206H275M845 206h233M353 240l-13 84M726 240l-13 84"/>
+  <g text-anchor="middle" font-weight="bold">
+    <text x="560" y="214" font-family="'DejaVu Sans Mono', Consolas, monospace" font-size="26" letter-spacing="1" fill="#ff9854">FLASH 1017 // TOKENS PER SECOND</text>
+    <g font-family="'DejaVu Sans', Arial, sans-serif">
+      <g font-size="60" fill="#f3f8ff">
+        <text x="177" y="284">10,042</text>
+        <text x="533" y="284">73.2</text>
+        <text x="913" y="284">320.5</text>
+      </g>
+      <g font-size="30" fill="#c5d5e6">
+        <text x="177" y="323">32K prefill</text>
+        <text x="533" y="323">1 code stream</text>
+        <text x="913" y="323">16 code streams</text>
+      </g>
+    </g>
   </g>
 </svg>
