@@ -1,0 +1,9 @@
+b6cdd50b718e8f137c588af4ef22bf43710c09eadfe6339e24fab05a291bf3fa  https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-cccl-13-0_13.0.50-1_arm64.deb
+c7966f9dff24d13f05536eed39cddeb059c80100042eb8383b5a1160ab036ed8  https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-cudart-13-0_13.0.48-1_arm64.deb
+6d4b218665afd9b3b018815eb133935479cd8437f6101ea656eae4ecf9e40bf5  https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-cudart-dev-13-0_13.0.48-1_arm64.deb
+6b483fc3a305d2581d6de683fbf6af7a50c530020cb878db5537ac19f114895d  https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-culibos-dev-13-0_13.0.39-1_arm64.deb
+c0d70de0af9d9df3cc6f9ed37e45eb1cee2b641f00a724520ad61a217f96fe12  https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-driver-dev-13-0_13.0.48-1_arm64.deb
+dac93582da210a157bc4d9e34c1a55214823ed94adceb43d641912b56e8e5094  https://ports.ubuntu.com/ubuntu-ports/pool/main/libn/libnl3/libnl-3-200_3.7.0-0.3build1_arm64.deb
+978dc9ba1f36b2813138563776c7640bd6bd86fbe0a3a7da47cb8c93bfcd3807  https://ports.ubuntu.com/ubuntu-ports/pool/main/libn/libnl3/libnl-route-3-200_3.7.0-0.3build1_arm64.deb
+ad765b2f80e19a9a5839d2840e40cd0e68d02199e1292de62bf495afd4c68d66  https://ports.ubuntu.com/ubuntu-ports/pool/main/r/rdma-core/libibverbs-dev_50.0-2build2_arm64.deb
+d5cf6b37c02ccc9609f96ac46b3a823ba087088e98a5f17ff823156c9a765eb0  https://ports.ubuntu.com/ubuntu-ports/pool/main/r/rdma-core/libibverbs1_50.0-2build2_arm64.deb

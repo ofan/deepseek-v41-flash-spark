@@ -65,43 +65,63 @@ lockfile. Rust crates must be available from their publishers or your reviewed c
 The build writes `work/compiled/source-build.json` with source-manifest and binary hashes;
 it is a provenance receipt, **not GPU acceptance or an exact-production binary claim**.
 
-### Historical off-serving cross-build
+### Build both ARM64 binaries on dev
 
-On x86-64 dev hosts, `rebuild-publication-engine.sh` uses the historical CUDA 13.0
-cross-build layout, with GNU AArch64 13.3, NVCC 13.0.48 and the GB10 `sm_121a`
-target. Use a reviewed, locally available cross-builder image and ARM64 development
-sysroot; the toolchain does not fetch them or need a GPU. The sysroot must include
-CUDA 13.0 SBSA headers, driver stubs, `libcudadevrt.a`, `libcudart_static.a`,
-shared `libcudart`, and ARM64 RDMA headers and `libibverbs` development libraries.
-A CUDA runtime alone may not provide these files. The included CMake toolchain
-uses `usr/local/cuda-13.0/targets/sbsa-linux` under the sysroot and expects `cuda`
-to alias that directory, with `cuda/lib64` resolving to the target's `lib`.
+From a clean clone on the x86-64 dev host, with Docker access, Bash, Python 3.11+
+(with the HLE dependencies from `requirements-hle.txt` for the optional HLE test),
+`curl`, `dpkg-deb` and GNU coreutils:
 
 ```sh
-mkdir -p work
-CROSS_BUILDER="$REVIEWED_BUILDER_IMAGE_ID" \
-ARM_SYSROOT="$REVIEWED_ARM64_SYSROOT" \
-TOOLCHAIN_FILE="$PWD/cmake/spark-cuda13-aarch64.cmake" \
-BUILD_OUTPUT="$PWD/work/cross-engine" \
-bash scripts/rebuild-publication-engine.sh
+bash scripts/build-dev.sh
+mkdir -p ../.tmp/test-scratch
+test_scratch="$(realpath ../.tmp/test-scratch)"
+TMPDIR="$test_scratch" GIT_CEILING_DIRECTORIES="$test_scratch" \
+  python3 -B -m unittest discover -s tests -v
 ```
 
-Use the repository's vendored frontend and its `Cargo.lock` for `dsfront`. The
-historical frontend compiler was Rust 1.94.0 targeting `aarch64-unknown-linux-gnu`.
-In the reviewed cross-builder with that Rust target, the ARM64 linker and the
-locked crates cached, mount the vendored frontend at `/src` read-only and run:
+Keep the test `TMPDIR` outside the clone: the HLE client deliberately rejects
+dataset and raw-answer paths inside the checkout. The Git ceiling prevents
+patch replay in temporary directories from discovering an enclosing Git repo.
 
-```sh
-cd /src
-cargo build --offline --locked --release --target aarch64-unknown-linux-gnu --target-dir /out
-```
+`build-dev.sh` requires the reviewed local CUDA and Rust toolchain images by the
+exact Docker image IDs in `sources.lock.json` under `dev_source_build`. They are
+already installed on dev as `pico-cross-builder:13.0` and
+`pico-vision-frontend-build:20261108`; the tags are informational. Other hosts
+must obtain those exact toolchain images before using this recipe; they are not
+published by this repository. There is no Docker pull or fallback to another
+compiler. The engine build uses NVCC 13.0.48 and GNU AArch64 13.3; the frontend
+uses Rust 1.94.0 and GNU AArch64 12.2. The two compiles run without network or GPU
+access, with source mounted read-only at fixed paths. The CUDA launcher uses
+object-directory intermediates and a stable seed per source file to avoid
+process-dependent metadata in the engine binary.
 
-The locked production artifact was built from the raw pin, before the vendored
-checkout generalized the default tokenizer path. That source-level substitution
-changes the binary even with the same compiler. Keep the production checksum as
-provenance and record freshly built hashes separately; do not substitute them for
-qualified artifact hashes. No runtime installation or GPU qualification follows
-from compilation alone.
+The engine build verifies the source manifest before and after copying the
+source into a private staging directory. It sets every staged regular file's
+mtime to `2000-01-01T00:00:00Z` (Unix epoch `946684800`) before compiling from
+`/src`. CUDA embeds input mtimes in fatbinaries, so this fixed time makes the
+build independent of checkout times and pin-update commits without modifying
+the checkout.
+
+The build provisions `work/dev-build/sysroot` from the original NVIDIA Ubuntu
+24.04 SBSA and Ubuntu Noble ARM64 package repositories. Each `.deb` is pinned by
+versioned URL and SHA-256 in `cmake/spark-sysroot-packages.lock`; extraction runs
+no installer or maintainer script. To provision only the sysroot, run
+`bash scripts/provision-spark-sysroot.sh` (default output `work/arm64-sysroot`).
+The frontend fetches its `Cargo.lock` dependencies into a new build-local cache
+before the offline compile. There is no download from an upstream engine repo,
+no runtime-image dependency and no checkpoint download.
+
+The build refuses an existing `work/dev-build` and verifies the two compiled
+outputs against `dev_source_build`:
+
+- `work/dev-build/engine/server/dsgb10_rank`
+- `work/dev-build/frontend/target/aarch64-unknown-linux-gnu/release/dsfront`
+
+These are **vendored source-build hashes**, not replacements for the top-level
+binary hashes that validate the published candidate. The published frontend used
+the unsanitized upstream pin; the vendored source intentionally generalizes local
+paths, including the default tokenizer path. Use the correct hash for each
+artifact. A checksum match is not GPU or serving qualification.
 
 ## Prepare the text assets
 
@@ -243,7 +263,6 @@ or build dependencies. No external engine checkout is required.
    conversion of this large checkpoint, extraction and all-in-one assembly must be
    executed/verified on a suitably provisioned build host. Offline tests do not prove
    that entire resource-intensive workflow or a stranger's fabric.
-3. **Exact compiler reproduction is not promised.** Original cross-toolchain/sysroot
-   inputs are not published. The native ARM64 build is supplied and source-verified,
-   but binary hashes can differ. Qualify your resulting image rather than editing
-   a guard to call it production-identical.
+3. **The dev source build is not a production rebuild.** Its hash pins cover the
+   documented dev toolchains and vendored source only. The native ARM64 build may
+   produce different hashes. Neither build substitutes for runtime qualification.
