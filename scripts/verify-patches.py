@@ -2,7 +2,6 @@
 """Replay the complete local patch series and compare every implementation byte."""
 import hashlib
 import json
-import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -14,16 +13,11 @@ def verify():
     if names!=[r['file'] for r in manifest['patches']]:raise ValueError('Patch series differs from manifest')
     with tempfile.TemporaryDirectory() as d:
         tree=Path(d)/'tree';shutil.copytree(ROOT/'vendor/upstream',tree)
-        env=os.environ.copy()
-        for key in ('GIT_DIR','GIT_WORK_TREE','GIT_COMMON_DIR','GIT_INDEX_FILE',
-                    'GIT_OBJECT_DIRECTORY','GIT_ALTERNATE_OBJECT_DIRECTORIES'):
-            env.pop(key,None)
-        env['GIT_CEILING_DIRECTORIES']=str(Path(d).resolve())
         for row in manifest['patches']:
             patch=ROOT/'patches'/row['file']
             if hashlib.sha256(patch.read_bytes()).hexdigest()!=row['sha256']:raise ValueError('Patch digest mismatch')
-            subprocess.run(['git','apply','--check',str(patch)],cwd=tree,env=env,check=True,capture_output=True)
-            subprocess.run(['git','apply',str(patch)],cwd=tree,env=env,check=True,capture_output=True)
+            subprocess.run(['git','apply','--check',str(patch)],cwd=tree,check=True,capture_output=True)
+            subprocess.run(['git','apply',str(patch)],cwd=tree,check=True,capture_output=True)
         target=ROOT/'vendor/engine'
         expected={str(p.relative_to(target)) for p in target.rglob('*') if p.is_file() and p.name!='SOURCE.json'}
         got={str(p.relative_to(tree)) for p in tree.rglob('*') if p.is_file() and p.name!='SOURCE.json'}

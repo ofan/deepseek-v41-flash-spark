@@ -74,11 +74,14 @@ From a clean clone on the x86-64 dev host, with Docker access, Bash, Python 3.11
 ```sh
 bash scripts/build-dev.sh
 mkdir -p ../.tmp/test-scratch
-TMPDIR="$(realpath ../.tmp/test-scratch)" python3 -B -m unittest discover -s tests -v
+test_scratch="$(realpath ../.tmp/test-scratch)"
+TMPDIR="$test_scratch" GIT_CEILING_DIRECTORIES="$test_scratch" \
+  python3 -B -m unittest discover -s tests -v
 ```
 
 Keep the test `TMPDIR` outside the clone: the HLE client deliberately rejects
-dataset and raw-answer paths inside the checkout.
+dataset and raw-answer paths inside the checkout. The Git ceiling prevents
+patch replay in temporary directories from discovering an enclosing Git repo.
 
 `build-dev.sh` requires the reviewed local CUDA and Rust toolchain images by the
 exact Docker image IDs in `sources.lock.json` under `dev_source_build`. They are
@@ -91,6 +94,13 @@ uses Rust 1.94.0 and GNU AArch64 12.2. The two compiles run without network or G
 access, with source mounted read-only at fixed paths. The CUDA launcher uses
 object-directory intermediates and a stable seed per source file to avoid
 process-dependent metadata in the engine binary.
+
+The engine build verifies the source manifest before and after copying the
+source into a private staging directory. It sets every staged regular file's
+mtime to `2000-01-01T00:00:00Z` (Unix epoch `946684800`) before compiling from
+`/src`. CUDA embeds input mtimes in fatbinaries, so this fixed time makes the
+build independent of checkout times and pin-update commits without modifying
+the checkout.
 
 The build provisions `work/dev-build/sysroot` from the original NVIDIA Ubuntu
 24.04 SBSA and Ubuntu Noble ARM64 package repositories. Each `.deb` is pinned by
