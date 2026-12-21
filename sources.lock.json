@@ -31,5 +31,11 @@
   "evidence_directory": "docs/operations/evidence/pico-image-support-20261111/retrial-spark-only",
   "production_engine_binary_sha256": "b12cbb69d30976d2a378f258fb2f75eee36da251ced1530f47ccea56993286b2",
   "candidate_manifest_digest": "sha256:bc042a4b33f56d8cbfcfac6f642f3ecf1f59c42ee7a9c26fed81fdfbae3bc979",
-  "qualification": "Sanitized runtime candidate; GPU serving qualification pending. Production digest is historical provenance only."
+  "qualification": "Sanitized runtime candidate; GPU serving qualification pending. Production digest is historical provenance only.",
+  "dev_source_build": {
+    "engine_builder": "sha256:2b4f41127b7a33a50f42e03994b9ab3754dcbb132c23b0c5e914c06d6d8fc657",
+    "frontend_builder": "sha256:a9b09bab5d1db48b4f924ac869b3232b6f2e7cc86aa6f2750731452c02027f6e",
+    "engine_binary_sha256": "5903279cf1321546230ac7055bfc5bf8479639e4b55a085a2fe5c4ddeb03ae22",
+    "frontend_binary_sha256": "1fa4cf4ded48e1cca5cd4a2fbb3a1f3c03f409c2489ef40f2d04356584265be3"
+  }
 }

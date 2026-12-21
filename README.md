@@ -54,6 +54,8 @@ The [public image with 1214 assets](docs/build.md#how-the-1214-install-works) di
 
 [Setup guide](docs/setup-spark.md) · [Troubleshooting](docs/setup-spark.md#troubleshooting) · [Build from source](docs/build.md)
 
+For an off-serving x86-64 build on dev, see the [ARM64 source-build recipe](docs/build.md#build-both-arm64-binaries-on-dev). No Sparks or model weights are needed.
+
 <details>
 <summary>Manual Docker commands, text and image checks, and shutdown</summary>
 
