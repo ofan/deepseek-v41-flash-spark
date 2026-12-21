@@ -543,19 +543,37 @@ impl AtomicParser {
                         }
                         return;
                     };
+                    if !self.buf[tail..tail + extra].trim().is_empty() {
+                        self.fail("invalid parameter close");
+                        return;
+                    }
                     let segment = format!(" {}", self.buf[..p].trim_start());
                     let Some((name, flag, value)) = match_param(&segment) else {
                         self.fail("invalid tool parameter");
                         return;
                     };
+                    if name.is_empty() || clean_protocol(&name) != name {
+                        self.fail("invalid parameter name");
+                        return;
+                    }
                     if self.args.iter().any(|(n, _, _)| n == &name) {
                         self.fail("duplicate tool parameter");
                         return;
                     }
-                    let value = if self.strict_tokens { value } else { clean_protocol(&value) };
-                    if flag == "false" && serde_json::from_str::<Value>(&value).is_err() {
-                        self.fail("invalid JSON tool parameter");
-                        return;
+                    let mut value = if self.strict_tokens { value } else { clean_protocol(&value) };
+                    if flag == "false" {
+                        // The 1214 wire also emits bare Python scalars, but never
+                        // rewrite quoted strings or admit Python containers/expressions.
+                        value = match value.trim() {
+                            "True" => "true".into(),
+                            "False" => "false".into(),
+                            "None" => "null".into(),
+                            _ => value,
+                        };
+                        if serde_json::from_str::<Value>(&value).is_err() {
+                            self.fail("invalid JSON tool parameter");
+                            return;
+                        }
                     }
                     self.args.push((name, value, flag));
                     self.consume(tail + extra + 1);
@@ -737,6 +755,28 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn invocation_commits_only_after_valid_close() {
+        let (params, close) = WIRE_CALL.split_once("</｜DSML｜ invoke>").unwrap();
+        let mut parser = AtomicParser::with_tools(ThinkingMode::Chat, true);
+        let mut deltas = Vec::new();
+        parser.push(params, &mut deltas);
+        assert!(deltas.is_empty());
+        parser.push(&format!("</｜DSML｜ invoke>{close}"), &mut deltas);
+        assert!(matches!(deltas.as_slice(), [Delta::ToolCallStart(..), Delta::ToolCallArgs(..), Delta::ToolCallEnd(..)]));
+
+        for invalid in [
+            WIRE_CALL.replace("</｜DSML｜ invoke>", "<｜DSML｜ parameter name=\"cmd\" string=\"true\">dup</｜DSML｜ parameter></｜DSML｜ invoke>"),
+            WIRE_CALL.replace("</｜DSML｜ parameter>", "</｜DSML｜ parameterx>"),
+            WIRE_CALL.replace("name=\"cmd\"", "name=\"\""),
+            WIRE_CALL.replace("string=\"true\">pwd", "string=\"false\">[True]"),
+        ] {
+            let (_, _, calls, err) = wire_run(&invalid, 1, true);
+            assert!(calls.is_empty(), "invalid invocation committed: {invalid}");
+            assert!(err.is_some(), "invalid invocation did not fail: {invalid}");
+        }
+    }
+
     #[test]
     fn wire_no_tools_never_passes_protocol() {
         let (_, _, calls, e) = wire_run(WIRE_CALL, 1, false);

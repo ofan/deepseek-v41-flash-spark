@@ -1514,6 +1514,24 @@ struct AdaptiveTokenSample {
     stopped: bool,
 }
 
+/// Split already-validated arguments for streaming clients. Never fragment
+/// pending model output, split a UTF-8 code point, or emit unbounded tiny frames.
+fn validated_argument_fragments(mut args: &str) -> impl Iterator<Item = &str> {
+    let step = 24.max(args.len().div_ceil(96));
+    std::iter::from_fn(move || {
+        if args.is_empty() {
+            return None;
+        }
+        let mut end = step.min(args.len());
+        while !args.is_char_boundary(end) {
+            end += 1;
+        }
+        let (head, tail) = args.split_at(end);
+        args = tail;
+        Some(head)
+    })
+}
+
 fn grammar_gate_flag(p: &Prepared) -> u32 {
     if p.tool_schemas.is_empty() { 0 } else { crate::protocol::FLAG_GRAMMAR_GATE }
 }
@@ -1527,6 +1545,8 @@ struct StrictJumpForward {
     was_in_reasoning: bool,
     last_json_span: String,
     last_json_end_bytes: usize,
+    last_dsml_hint: String,
+    emit_dsml_hint: bool,
     fsm_logged: bool,
     emit_jf: bool,
 }
@@ -1550,6 +1570,8 @@ impl StrictJumpForward {
             was_in_reasoning: p.mode == ThinkingMode::Thinking,
             last_json_span: String::new(),
             last_json_end_bytes: 0,
+            last_dsml_hint: String::new(),
+            emit_dsml_hint: p.strict_schema && !p.tool_schemas.is_empty(),
             fsm_logged: false,
             emit_jf: p.strict_schema && p.tool_schemas.is_empty(),
         }))
@@ -1573,6 +1595,7 @@ impl StrictJumpForward {
             self.was_in_reasoning = false;
         }
         let mut json_advanced = false;
+        let mut tool_advanced = false;
 
         for d in deltas {
             match d {
@@ -1591,6 +1614,7 @@ impl StrictJumpForward {
                     }
                 }
                 Delta::ToolCallStart(i, name) => {
+                    self.last_dsml_hint.clear();
                     let (_, bare) = api_tool_name(encoding, name);
                     if let Some(schema) = self.tool_schemas.get(name).or_else(|| self.tool_schemas.get(bare)) {
                         self.active_tool_fsm = Some((*i, JsonSchemaFsm::new((**schema).clone())));
@@ -1602,6 +1626,7 @@ impl StrictJumpForward {
                     if let Some((active_i, ref mut fsm)) = self.active_tool_fsm {
                         if active_i == *i && !chunk.is_empty() {
                             let _ = fsm.push_str(chunk);
+                            tool_advanced = true;
                         }
                     }
                 }
@@ -1649,6 +1674,24 @@ impl StrictJumpForward {
 
         if self.tool_schemas.is_empty() {
             return true;  // advisory JSON jump-forward has no grammar gate
+        }
+        // Keep the strict-mode advisory wire contract. A 0x05 frame carries no
+        // position acknowledgement, and the engine drops it for gated flights.
+        // Only the permit below can admit the next token at `observed`.
+        if self.emit_dsml_hint && tool_advanced && !in_reasoning {
+            if let Some((_, fsm)) = &self.active_tool_fsm {
+                let span = fsm.next_forced_dsml_span();
+                if span.is_empty() {
+                    self.last_dsml_hint.clear();
+                } else if span != self.last_dsml_hint {
+                    let ids: Vec<_> = tok.encode(&span).into_iter()
+                        .filter(|&id| (id as usize) < vocab_size).take(JF_MAX_TOKENS).collect();
+                    if !ids.is_empty() {
+                        engine.send_jump_forward(req_id, &ids);
+                        self.last_dsml_hint = span;
+                    }
+                }
+            }
         }
         let mask = if in_reasoning || raw_batch_has_tag {
             None
@@ -1848,11 +1891,17 @@ impl Gen {
                                 "top_logprobs": tops
                             }));
                         }
-                        self.tok_scratch.clear();
-                        self.dec.push(&self.app.tok, id, &mut self.tok_scratch);
                         let is_te = self.app.think_end_id == Some(id);
                         let is_dsml = self.app.dsml_id == Some(id);
                         let is_eos = self.app.eos_id == Some(id);
+                        // Filter reserved tokenizer IDs, not spellings assembled
+                        // from ordinary tokens. Still account for the sampled ID in
+                        // `observed` so the following permit cannot drift a token.
+                        if self.app.tok.is_special(id) && !(is_te || is_dsml || is_eos) {
+                            continue;
+                        }
+                        self.tok_scratch.clear();
+                        self.dec.push(&self.app.tok, id, &mut self.tok_scratch);
                         if !self.tok_scratch.is_empty() {
                             if is_dsml || self.tok_scratch.contains('<') || self.tok_scratch.contains(crate::encoding::DSML) {
                                 batch_has_tag = true;
@@ -4554,13 +4603,17 @@ fn stream(app: Arc<App>, mut p: Prepared, req: Value, pass: Option<Pass>) -> Res
                             step_lp = lp;
                             continue;
                         }
-                        let mut buf = String::with_capacity(choice_prefix.len() + chunk.len() + 96);
-                        buf.push_str(&choice_prefix);
-                        let _ = write!(buf, r#""tool_calls":[{{"index":{i},"function":{{"arguments":"#);
-                        crate::pyjson::write_str(&mut buf, &chunk);
-                        buf.push_str("}}]");
-                        finish_suffix(&mut buf, lp, None);
-                        buf
+                        let mut lp = lp;
+                        for fragment in validated_argument_fragments(&chunk) {
+                            let mut buf = String::with_capacity(choice_prefix.len() + fragment.len() + 96);
+                            buf.push_str(&choice_prefix);
+                            let _ = write!(buf, r#""tool_calls":[{{"index":{i},"function":{{"arguments":"#);
+                            crate::pyjson::write_str(&mut buf, fragment);
+                            buf.push_str("}}]");
+                            finish_suffix(&mut buf, lp.take(), None);
+                            if send_str(buf).await.is_err() { return; }
+                        }
+                        continue;
                     }
                     Delta::ToolCallEnd(_) => {
                         step_lp = lp;
@@ -5162,11 +5215,13 @@ fn anthropic_stream(app: Arc<App>, mut p: Prepared, req: Value, pass: Pass) -> R
                         if (!p.parallel_tool_calls && i >= 1) || chunk.is_empty() {
                             continue;
                         }
-                        let mut buf = String::with_capacity(chunk.len() + 104);
-                        let _ = write!(buf, r#"{{"type":"content_block_delta","index":{block_idx},"delta":{{"type":"input_json_delta","partial_json":"#);
-                        crate::pyjson::write_str(&mut buf, &chunk);
-                        buf.push_str("}}");
-                        if send_raw("content_block_delta", buf).await.is_err() { return; }
+                        for fragment in validated_argument_fragments(&chunk) {
+                            let mut buf = String::with_capacity(fragment.len() + 104);
+                            let _ = write!(buf, r#"{{"type":"content_block_delta","index":{block_idx},"delta":{{"type":"input_json_delta","partial_json":"#);
+                            crate::pyjson::write_str(&mut buf, fragment);
+                            buf.push_str("}}");
+                            if send_raw("content_block_delta", buf).await.is_err() { return; }
+                        }
                     }
                     Delta::ToolCallEnd(i) => {
                         if !p.parallel_tool_calls && i >= 1 {
