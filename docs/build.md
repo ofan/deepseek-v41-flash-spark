@@ -65,9 +65,43 @@ lockfile. Rust crates must be available from their publishers or your reviewed c
 The build writes `work/compiled/source-build.json` with source-manifest and binary hashes;
 it is a provenance receipt, **not GPU acceptance or an exact-production binary claim**.
 
-The optional `rebuild-publication-engine.sh` cross-build helper also consumes the
-included source. Its exact original cross-builder/sysroot is not distributed; prefer
-the documented native ARM64 route unless you supply and qualify your own toolchain.
+### Historical off-serving cross-build
+
+On x86-64 dev hosts, `rebuild-publication-engine.sh` uses the historical CUDA 13.0
+cross-build layout, with GNU AArch64 13.3, NVCC 13.0.48 and the GB10 `sm_121a`
+target. Use a reviewed, locally available cross-builder image and ARM64 development
+sysroot; the toolchain does not fetch them or need a GPU. The sysroot must include
+CUDA 13.0 SBSA headers, driver stubs, `libcudadevrt.a`, `libcudart_static.a`,
+shared `libcudart`, and ARM64 RDMA headers and `libibverbs` development libraries.
+A CUDA runtime alone may not provide these files. The included CMake toolchain
+uses `usr/local/cuda-13.0/targets/sbsa-linux` under the sysroot and expects `cuda`
+to alias that directory, with `cuda/lib64` resolving to the target's `lib`.
+
+```sh
+mkdir -p work
+CROSS_BUILDER="$REVIEWED_BUILDER_IMAGE_ID" \
+ARM_SYSROOT="$REVIEWED_ARM64_SYSROOT" \
+TOOLCHAIN_FILE="$PWD/cmake/spark-cuda13-aarch64.cmake" \
+BUILD_OUTPUT="$PWD/work/cross-engine" \
+bash scripts/rebuild-publication-engine.sh
+```
+
+Use the repository's vendored frontend and its `Cargo.lock` for `dsfront`. The
+historical frontend compiler was Rust 1.94.0 targeting `aarch64-unknown-linux-gnu`.
+In the reviewed cross-builder with that Rust target, the ARM64 linker and the
+locked crates cached, mount the vendored frontend at `/src` read-only and run:
+
+```sh
+cd /src
+cargo build --offline --locked --release --target aarch64-unknown-linux-gnu --target-dir /out
+```
+
+The locked production artifact was built from the raw pin, before the vendored
+checkout generalized the default tokenizer path. That source-level substitution
+changes the binary even with the same compiler. Keep the production checksum as
+provenance and record freshly built hashes separately; do not substitute them for
+qualified artifact hashes. No runtime installation or GPU qualification follows
+from compilation alone.
 
 ## Prepare the text assets
 
