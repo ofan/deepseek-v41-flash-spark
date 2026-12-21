@@ -1,0 +1,1987 @@
+// The indexer: query preparation, scores with the block-scaled FP4 MMA, and torch.topk-exact selection.
+#include <algorithm>
+#include <cstdlib>
+#include <mutex>
+
+#include "attn/attn.h"
+#include "attn/attn_common.cuh"
+#include "attn/launch.h"
+#include "common/check.h"
+#include "kernels/w5g_fused_ring.cuh"
+
+namespace attn {
+namespace {
+
+// D += A (16x64 e2m1, row-major) * B (64x8 e2m1) with one ue8m0 scale per 32 of K. Operand layout
+// verified bit-exact in tests/mma_fp4_probe.cu (lane 4g+t: A rows g, g+8; B column g; C (g|g+8, 2t|2t+1)).
+__device__ __forceinline__ void mma_fp4(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                        uint32_t b0, uint32_t b1, uint32_t sa, uint32_t sb) {
+  asm("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::2X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0, 0}, %11, {0, 0};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sa), "r"(sb));
+}
+
+// bf16 bits -> an unsigned key with the same order (0 stays free for "no candidate": it sits below -inf)
+__device__ __forceinline__ uint32_t key_from_bf16(uint32_t b) { return (b & 0x8000) ? (~b & 0xFFFF) : (b | 0x8000); }
+
+struct Range {
+  int lo, hi;
+};
+// The part of [0, n) a rank scores, n = the compressed length the last (newest) row of the session sees.
+__device__ __forceinline__ Range dense_range(const int* pos, int last, int ratio, int part, int nparts) {
+  int n = (pos[last] + 1) / ratio;
+  int chunk = ((n + nparts - 1) / nparts + 63) & ~63;
+  int lo = min(n, part * chunk);
+  return {lo, min(n, lo + chunk)};
+}
+
+// ---- queries --------------------------------------------------------------------------------------
+
+// One (row, head) query's inputs as one lane holds them: src its 128 bf16, p the row's position. Lane l holds
+// elements 4l..4l+3 (so a block of 32 is 8 lanes) and, from lane 16 on (dims 64..127), the rotary table's
+// entries for pairs 2l-32 and 2l-31.
+struct QIn {
+  uint2 raw;
+  float2 cs[2];
+};
+__device__ __forceinline__ QIn q_load(const uint16_t* src, int p, const float2* table, int lane) {
+  QIn in;
+  in.raw = *reinterpret_cast<const uint2*>(src + 4 * lane);
+  in.cs[0] = in.cs[1] = make_float2(0.f, 0.f);
+  if (lane >= 16) {
+    const float2* tb = table + (size_t)p * 32 + 2 * lane - 32;
+    in.cs[0] = tb[0];
+    in.cs[1] = tb[1];
+  }
+  return in;
+}
+
+// One (row, head) query by one warp from its inputs (q_load); out: the 64 code bytes, the scale word and the
+// head weight.
+__device__ __forceinline__ void q_prep_in(const QIn& in, float wproj, int lane, uint8_t* q_out, uint32_t* sc_out,
+                                          float* w_out, uint16_t* debug) {
+  const uint2 raw = in.raw;
+  float v[4] = {__uint_as_float(raw.x << 16), __uint_as_float(raw.x & 0xffff0000u), __uint_as_float(raw.y << 16),
+                __uint_as_float(raw.y & 0xffff0000u)};
+  if (lane >= 16) {  // dims 64..127: rotary pairs 2l-32 and 2l-31
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      float2 cs = in.cs[j];
+      rope_pair(v[2 * j], v[2 * j + 1], cs.x, cs.y, false);
+      v[2 * j] = bfround(v[2 * j]);
+      v[2 * j + 1] = bfround(v[2 * j + 1]);
+    }
+  }
+  float am = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+  am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+  am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
+  am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 4));
+  const float s = fp4_e8m0_scale(am), inv = pow2_inv(s);
+  uint32_t c[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) c[i] = fp4_code_inv(v[i], inv);
+  // canonical bytes 2l and 2l+1 share a word, so they stay adjacent in the transposed order
+  *reinterpret_cast<uint16_t*>(q_out + fp4x128_byte(2 * lane)) = (uint16_t)(c[0] | c[1] << 4 | c[2] << 8 | c[3] << 12);
+  uint32_t e = f_to_ue8m0(s);
+  uint32_t word = __shfl_sync(0xffffffffu, e, 0) | __shfl_sync(0xffffffffu, e, 8) << 8 |
+                  __shfl_sync(0xffffffffu, e, 16) << 16 | __shfl_sync(0xffffffffu, e, 24) << 24;
+  if (lane == 0) {
+    *sc_out = word;
+    *w_out = __fmul_rn(wproj, 0x1p-6f);  // softmax_scale * n_heads^-0.5 = 128^-0.5 * 32^-0.5, exact
+  }
+  if (debug) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) debug[4 * lane + i] = f2bf(__fmul_rn(e2m1_to_f(c[i]), s));
+  }
+}
+__device__ __forceinline__ void q_prep_head(const uint16_t* src, float wproj, int p, const float2* table, int lane,
+                                            uint8_t* q_out, uint32_t* sc_out, float* w_out, uint16_t* debug) {
+  q_prep_in(q_load(src, p, table, lane), wproj, lane, q_out, sc_out, w_out, debug);
+}
+
+// one warp per (row, head)
+__global__ void __launch_bounds__(128) q_prep_kernel(const uint16_t* iq_pre, const float* wproj, const int* pos,
+                                                     const float2* table, IndexQ q, uint16_t* debug_q, int rows) {
+  int wid = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x & 31;
+  if (wid >= rows * kIdxHeads) return;
+  q_prep_head(iq_pre + (size_t)wid * kIdxDim, wproj[wid], pos[wid / kIdxHeads], table, lane, q.q + (size_t)wid * 64,
+              q.sc + wid, q.w + wid, debug_q ? debug_q + (size_t)wid * kIdxDim : nullptr);
+}
+
+// ---- scores ---------------------------------------------------------------------------------------
+// score[r][p] = bf16(sum_h bf16(relu(bf16(q[r,h] . k[p])) * w[r,h])), as model.py's einsum, relu, mul
+// and sum. The fp4 dot products are exact in fp32 (both here and in the reference) unless a vector's
+// block scales spread over more than ~2^11; the head sum is fp32 in another order (bf16-exact in practice).
+// A tile is 16 positions (MMA rows) x 8 heads (MMA columns); four column tiles cover the 32 heads.
+
+constexpr int kScoreWarps = 4, kScoreTiles = 4, kScorePos = kScoreWarps * kScoreTiles * 16;
+static_assert(kScorePos == kScoreAlign, "keys_stride padding");
+
+struct ScoreArgs {
+  const uint8_t* q;
+  const uint32_t* qsc;
+  const float* w;
+  const int* pos;
+  int rows, ratio;
+  const uint8_t* k;
+  const uint32_t* ksc;
+  int part, nparts;
+  const int* blocks;
+  int nblocks;
+  uint16_t* keys;
+  int keys_stride;
+  uint16_t* bkeys;
+  int bkeys_stride;
+  const int* slot;    // IndexKeys' session slots (attn.h): slot s's keys from entry s * slot_entries on
+  int slot_entries;  // (slot_entries below)
+};
+
+// Row r's session's first key entry: an offset in entries, so that the key pointers stay kernel parameters
+// (pointers held in registers cost index_dense spills)
+__device__ __forceinline__ uint32_t keys_of(const ScoreArgs& a, int r) {
+  return a.slot ? (uint32_t)a.slot[r] * a.slot_entries : 0u;
+}
+
+// A 16-position tile's keys as one lane holds them: the positions of MMA rows g and g + 8 (-1 for none),
+// their code words for this lane, and the scales of MMA row g + 8(t&1), which this lane supplies.
+struct TileKeys {
+  int p0, p1;
+  uint4 k0, k1;
+  uint32_t sa;
+};
+__device__ __forceinline__ TileKeys load_tile(const ScoreArgs& a, uint32_t e0, const int* blist, int i0, int n, int lo,
+                                              int lane) {
+  int g = lane >> 2, t = lane & 3;
+  TileKeys k;
+  if (blist) {
+    int b0 = blist[i0 >> 3], b1 = (i0 >> 3) + 1 < a.nblocks ? blist[(i0 >> 3) + 1] : -1;
+    k.p0 = b0 < 0 ? -1 : b0 * 8 + g;
+    k.p1 = b1 < 0 ? -1 : b1 * 8 + g;
+  } else {
+    k.p0 = i0 + g < n ? lo + i0 + g : -1;
+    k.p1 = i0 + 8 + g < n ? lo + i0 + 8 + g : -1;
+  }
+  k.k0 = make_uint4(0, 0, 0, 0);
+  k.k1 = k.k0;
+  uint32_t s0 = 0x7f7f7f7fu, s1 = 0x7f7f7f7fu;
+  if (k.p0 >= 0) {  // entry e0 + p0, unsigned: one wide multiply-add per address
+    const uint32_t e = e0 + k.p0;
+    k.k0 = __ldg(reinterpret_cast<const uint4*>(a.k + (size_t)e * 64) + t);
+    s0 = __ldg(a.ksc + e);
+  }
+  if (k.p1 >= 0) {
+    const uint32_t e = e0 + k.p1;
+    k.k1 = __ldg(reinterpret_cast<const uint4*>(a.k + (size_t)e * 64) + t);
+    s1 = __ldg(a.ksc + e);
+  }
+  k.sa = (t & 1) ? s1 : s0;
+  return k;
+}
+
+__device__ __forceinline__ uint64_t idx_l2_ef() {
+  uint64_t pol;
+  asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+  return pol;
+}
+__device__ __forceinline__ TileKeys load_tile_ef(const ScoreArgs& a, uint32_t e0, const int* blist, int i0, int n,
+                                                 int lo, int lane, uint64_t pol) {
+  int g = lane >> 2, t = lane & 3;
+  TileKeys k;
+  if (blist) {
+    int b0 = blist[i0 >> 3], b1 = (i0 >> 3) + 1 < a.nblocks ? blist[(i0 >> 3) + 1] : -1;
+    k.p0 = b0 < 0 ? -1 : b0 * 8 + g;
+    k.p1 = b1 < 0 ? -1 : b1 * 8 + g;
+  } else {
+    k.p0 = i0 + g < n ? lo + i0 + g : -1;
+    k.p1 = i0 + 8 + g < n ? lo + i0 + 8 + g : -1;
+  }
+  k.k0 = make_uint4(0, 0, 0, 0);
+  k.k1 = k.k0;
+  uint32_t s0 = 0x7f7f7f7fu, s1 = 0x7f7f7f7fu;
+  if (k.p0 >= 0) {
+    const uint32_t e = e0 + k.p0;
+    const void* kp = reinterpret_cast<const uint4*>(a.k + (size_t)e * 64) + t;
+    asm volatile("ld.global.nc.L1::evict_normal.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                 : "=r"(k.k0.x), "=r"(k.k0.y), "=r"(k.k0.z), "=r"(k.k0.w)
+                 : "l"(kp), "l"(pol));
+    asm volatile("ld.global.nc.L1::evict_normal.L2::cache_hint.u32 %0, [%1], %2;"
+                 : "=r"(s0)
+                 : "l"(a.ksc + e), "l"(pol));
+  }
+  if (k.p1 >= 0) {
+    const uint32_t e = e0 + k.p1;
+    const void* kp = reinterpret_cast<const uint4*>(a.k + (size_t)e * 64) + t;
+    asm volatile("ld.global.nc.L1::evict_normal.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                 : "=r"(k.k1.x), "=r"(k.k1.y), "=r"(k.k1.z), "=r"(k.k1.w)
+                 : "l"(kp), "l"(pol));
+    asm volatile("ld.global.nc.L1::evict_normal.L2::cache_hint.u32 %0, [%1], %2;"
+                 : "=r"(s1)
+                 : "l"(a.ksc + e), "l"(pol));
+  }
+  k.sa = (t & 1) ? s1 : s0;
+  return k;
+}
+
+// Adds a key to a histogram of key>>5 in packed u16 counters (bin b: half b&1 of word b>>1).
+__device__ __forceinline__ void hist_add(uint32_t* h, uint32_t key) {
+  atomicAdd(&h[key >> 6], 1u << ((key >> 1) & 16));
+}
+
+// One row's scores of a tile: its keys krow[i0 .. i0+16) and, with brow, the block maxima of blocks i0/8 and
+// i0/8 + 1 (the block of the row's newest position, len - 1, pinned to 0xFFFF). sq/ssc/sw: the row's queries.
+// hk (hb): histograms (hist_add) that also count the nonzero keys (block maxima) written.
+__device__ __forceinline__ void score_tile_row(const TileKeys& k, const uint8_t (*sq)[64], const uint32_t* ssc,
+                                               const float* sw, int len, int i0, int lo, uint16_t* krow,
+                                               uint16_t* brow, int lane, uint32_t* hk = nullptr,
+                                               uint32_t* hb = nullptr) {
+  int g = lane >> 2, t = lane & 3;
+  float acc0 = 0.f, acc1 = 0.f;
+#pragma unroll
+  for (int nt = 0; nt < 4; ++nt) {
+    int h = nt * 8 + g;
+    uint4 qv = *reinterpret_cast<const uint4*>(&sq[h][16 * t]);
+    uint32_t qs = ssc[h];
+    float d[4] = {0.f, 0.f, 0.f, 0.f};
+    mma_fp4(d, k.k0.x, k.k1.x, k.k0.y, k.k1.y, qv.x, qv.y, k.sa & 0xffff, qs & 0xffff);
+    mma_fp4(d, k.k0.z, k.k1.z, k.k0.w, k.k1.w, qv.z, qv.w, k.sa >> 16, qs >> 16);
+    float w0 = sw[nt * 8 + 2 * t], w1 = sw[nt * 8 + 2 * t + 1];
+    acc0 = __fadd_rn(acc0, bfround(__fmul_rn(fmaxf(bfround(d[0]), 0.f), w0)));
+    acc0 = __fadd_rn(acc0, bfround(__fmul_rn(fmaxf(bfround(d[1]), 0.f), w1)));
+    acc1 = __fadd_rn(acc1, bfround(__fmul_rn(fmaxf(bfround(d[2]), 0.f), w0)));
+    acc1 = __fadd_rn(acc1, bfround(__fmul_rn(fmaxf(bfround(d[3]), 0.f), w1)));
+  }
+  acc0 = __fadd_rn(acc0, __shfl_xor_sync(0xffffffffu, acc0, 1));
+  acc0 = __fadd_rn(acc0, __shfl_xor_sync(0xffffffffu, acc0, 2));
+  acc1 = __fadd_rn(acc1, __shfl_xor_sync(0xffffffffu, acc1, 1));
+  acc1 = __fadd_rn(acc1, __shfl_xor_sync(0xffffffffu, acc1, 2));
+  uint32_t key0 = (k.p0 >= 0 && k.p0 < len) ? key_from_bf16(f2bf(acc0)) : 0u;
+  uint32_t key1 = (k.p1 >= 0 && k.p1 < len) ? key_from_bf16(f2bf(acc1)) : 0u;
+  if (t == 0) krow[i0 + g] = (uint16_t)key0;
+  if (t == 1) krow[i0 + 8 + g] = (uint16_t)key1;
+  if (hk && t < 2 && (t ? key1 : key0)) hist_add(hk, t ? key1 : key0);
+  if (brow) {  // block maxima over g (lanes 4g): blocks i0/8 and i0/8 + 1
+#pragma unroll
+    for (int o = 4; o < 32; o <<= 1) {
+      key0 = max(key0, __shfl_xor_sync(0xffffffffu, key0, o));
+      key1 = max(key1, __shfl_xor_sync(0xffffffffu, key1, o));
+    }
+    if (lane == 0) {
+      int pin = len > 0 ? (len - 1) >> 3 : -1, b = (lo + i0) >> 3;
+      uint32_t m0 = b == pin ? 0xFFFF : key0, m1 = b + 1 == pin ? 0xFFFF : key1;
+      brow[i0 >> 3] = (uint16_t)m0;
+      brow[(i0 >> 3) + 1] = (uint16_t)m1;
+      if (hb && m0) hist_add(hb, m0);
+      if (hb && m1) hist_add(hb, m1);
+    }
+  }
+}
+
+template <int RB>
+__global__ void __launch_bounds__(128) score_kernel(ScoreArgs a) {
+  __shared__ __align__(16) uint8_t sq[RB][kIdxHeads][64];
+  __shared__ uint32_t ssc[RB][kIdxHeads];
+  __shared__ float sw[RB][kIdxHeads];
+  __shared__ int slen[RB];
+  int r0 = blockIdx.y * RB, nr = min(RB, a.rows - r0);
+  int lo = 0, n;
+  if (a.blocks) {
+    n = a.nblocks * 8;
+  } else {
+    Range d = dense_range(a.pos, a.rows - 1, a.ratio, a.part, a.nparts);
+    lo = d.lo;
+    n = d.hi - d.lo;
+  }
+  int base = blockIdx.x * kScorePos;
+  if (base >= n) return;
+  const uint4* qsrc = reinterpret_cast<const uint4*>(a.q + (size_t)r0 * kIdxHeads * 64);
+  for (int i = threadIdx.x; i < nr * kIdxHeads * 4; i += blockDim.x) reinterpret_cast<uint4*>(&sq[0][0][0])[i] = qsrc[i];
+  for (int i = threadIdx.x; i < nr * kIdxHeads; i += blockDim.x) {
+    (&ssc[0][0])[i] = a.qsc[(size_t)r0 * kIdxHeads + i];
+    (&sw[0][0])[i] = a.w[(size_t)r0 * kIdxHeads + i];
+  }
+  if (threadIdx.x < nr) slen[threadIdx.x] = (a.pos[r0 + threadIdx.x] + 1) / a.ratio;
+  __syncthreads();
+  int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int* blist = a.blocks ? a.blocks + (size_t)r0 * a.nblocks : nullptr;
+  for (int tile = 0; tile < kScoreTiles; ++tile) {
+    int i0 = base + (warp * kScoreTiles + tile) * 16;
+    if (i0 >= n) break;
+    TileKeys k = load_tile(a, 0, blist, i0, n, lo, lane);  // one session (index_score)
+    for (int rr = 0; rr < nr; ++rr)
+      score_tile_row(k, sq[rr], ssc[rr], sw[rr], slen[rr], i0, lo, a.keys + (size_t)(r0 + rr) * a.keys_stride,
+                     a.bkeys ? a.bkeys + (size_t)(r0 + rr) * a.bkeys_stride : nullptr, lane);
+  }
+}
+
+// ---- selection ------------------------------------------------------------------------------------
+// One CTA per row, three passes over the keys: a 2048-bin histogram of key>>5 finds the bin holding the
+// k-th key, a 32-bin histogram inside it finds the exact threshold key, and an ordered pass writes the
+// keys above it plus the first `need` keys equal to it, in scan order (= ascending position).
+
+constexpr int kSelThreads = 1024, kSelPer = 16, kSelChunk = kSelThreads * kSelPer;
+
+struct SelectArgs {
+  const uint16_t* keys;
+  int keys_stride;
+  int n;  // scan length; -1: this part's dense length (from pos/ratio/part/nparts)
+  const int* pos;
+  int rows, ratio, part, nparts;
+  int unit;  // 1: positions; 8: block maxima -> block indices
+  const int* blocks;
+  int nblocks;
+  const int* cand;
+  int cand_stride;
+  int kmax;
+  int* out_pos;
+  uint16_t* out_key;
+  int out_stride;
+  const int* slot;  // session slots (attn.h): a dense part's length is the row's session's
+};
+
+__device__ __forceinline__ int scan_pos(const SelectArgs& a, int r, int i, int lo) {
+  if (a.cand) return a.cand[(size_t)r * a.cand_stride + i];
+  if (a.blocks) {
+    int b = a.blocks[(size_t)r * a.nblocks + (i >> 3)];
+    return b < 0 ? -1 : b * 8 + (i & 7);
+  }
+  return lo / a.unit + i;
+}
+
+// exclusive prefix over the 1024 threads; *total gets the sum. tmp: 64 words.
+__device__ __forceinline__ uint32_t block_excl_scan(uint32_t v, uint32_t* tmp, uint32_t* total) {
+  int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+  uint32_t x = v;
+#pragma unroll
+  for (int o = 1; o < 32; o <<= 1) {
+    uint32_t y = __shfl_up_sync(0xffffffffu, x, o);
+    if (lane >= o) x += y;
+  }
+  __syncthreads();
+  if (lane == 31) tmp[w] = x;
+  __syncthreads();
+  if (w == 0) {
+    uint32_t s = tmp[lane];
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+      uint32_t y = __shfl_up_sync(0xffffffffu, s, o);
+      if (lane >= o) s += y;
+    }
+    tmp[32 + lane] = s;
+  }
+  __syncthreads();
+  *total = tmp[63];
+  return (w ? tmp[32 + w - 1] : 0) + x - v;
+}
+
+// kL2: keys other CTAs of this launch wrote (L2 loads; L1 is not coherent)
+template <bool kL2>
+__device__ __forceinline__ void load16(const uint16_t* row, int i0, int n, uint32_t (&k)[16]) {
+  if (i0 + 16 <= n) {
+    const uint4* p = reinterpret_cast<const uint4*>(row + i0);
+    uint4 a = kL2 ? __ldcg(p) : p[0], b = kL2 ? __ldcg(p + 1) : p[1];
+    const uint32_t wd[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      k[2 * j] = wd[j] & 0xffff;
+      k[2 * j + 1] = wd[j] >> 16;
+    }
+  } else {
+#pragma unroll
+    for (int j = 0; j < 16; ++j) k[j] = i0 + j < n ? (kL2 ? __ldcg(row + i0 + j) : row[i0 + j]) : 0u;
+  }
+}
+
+// The exact threshold key inside bin `bin`, from its histogram h2 of key & 31 (warp 0): info[2] gets the K-th
+// key, info[3] how many keys equal to it to take; `above` keys lie above the bin.
+__device__ __forceinline__ void threshold_key(const uint32_t* h2, uint32_t bin, uint32_t above, uint32_t K,
+                                              uint32_t* info) {
+  int tid = threadIdx.x;
+  if (tid < 32) {  // lane j looks at sub-bin 31-j, counting from the top
+    uint32_t c = h2[31 - tid], incl = c;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+      uint32_t y = __shfl_up_sync(0xffffffffu, incl, o);
+      if (tid >= o) incl += y;
+    }
+    uint32_t excl = incl - c;
+    if (above + excl < K && K <= above + incl) {
+      info[2] = (bin << 5) | (31 - tid);
+      info[3] = K - (above + excl);
+    }
+  }
+  __syncthreads();
+}
+
+// The 8 keys row[i0 .. i0 + 8) (i0 a multiple of 8, all written)
+template <bool kL2>
+__device__ __forceinline__ void load8(const uint16_t* row, int i0, uint32_t (&k)[8]) {
+  const uint4* p = reinterpret_cast<const uint4*>(row + i0);
+  uint4 a = kL2 ? __ldcg(p) : p[0];
+  const uint32_t wd[4] = {a.x, a.y, a.z, a.w};
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    k[2 * j] = wd[j] & 0xffff;
+    k[2 * j + 1] = wd[j] >> 16;
+  }
+}
+
+// Row r's selection by the 1024 threads of a CTA, given the histogram of its keys' key>>5 (key 0, none, not
+// counted; thread tid holds bins 2047 - 2 tid and 2046 - 2 tid): the bin holding the k-th key, a 32-bin
+// histogram inside it finds the exact threshold key, and an ordered pass writes the keys above it plus the
+// first `need` keys equal to it, in scan order (= ascending position). With room for `cap` candidates
+// (ckey/cidx in shared memory), when the keys in or above the threshold bin fit there, one ordered pass
+// gathers them instead and the rest works on those: over the keys, or with bmax (the maxima of the row's
+// blocks of 8 keys) over those, listing the blocks that reach the bin in blist (room for cap), then over the
+// keys of the listed blocks.
+template <bool kL2>
+__device__ __forceinline__ void select_bins(const SelectArgs& a, int r, int lo, int n, uint32_t top, uint32_t next,
+                                            int cap = 0, uint16_t* ckey = nullptr, uint32_t* cidx = nullptr,
+                                            const uint16_t* bmax = nullptr, uint16_t* blist = nullptr,
+                                            const uint16_t* row_override = nullptr) {
+  __shared__ uint32_t h2[32];
+  __shared__ uint32_t tmp[64];
+  __shared__ uint32_t info[5];  // threshold bin, keys above it, threshold key, ties to take, keys in the bin
+  int tid = threadIdx.x;
+  const uint16_t* row = row_override ? row_override : a.keys + (size_t)r * a.keys_stride;
+  if (tid < 32) h2[tid] = 0;
+  uint32_t total, pre = block_excl_scan(top + next, tmp, &total);
+  uint32_t K = min((uint32_t)a.kmax, total);
+  if (K > 0) {
+    if (pre < K && K <= pre + top) {
+      info[0] = 2047 - 2 * tid;
+      info[1] = pre;
+      info[4] = top;
+    } else if (pre + top < K && K <= pre + top + next) {
+      info[0] = 2046 - 2 * tid;
+      info[1] = pre + top;
+      info[4] = next;
+    }
+  }
+  __syncthreads();
+  int* opos = a.out_pos + (size_t)r * a.out_stride;
+  uint16_t* okey = a.out_key ? a.out_key + (size_t)r * a.out_stride : nullptr;
+  if (K > 0 && info[1] + info[4] <= (uint32_t)cap) {
+    // the candidates, in scan order, and the threshold bin's histogram
+    uint32_t bin = info[0], above = info[1], nc = 0;
+    auto take = [&](uint32_t k, int i, uint32_t& o) {
+      if (k && (k >> 5) >= bin && o < (uint32_t)cap) {
+        ckey[o] = (uint16_t)k;
+        cidx[o++] = i;
+        if ((k >> 5) == bin) atomicAdd(&h2[k & 31], 1u);
+      }
+    };
+    if (bmax) {  // the blocks that reach the bin, in order (each holds a candidate, so at most cap)
+      const int nb = (n + 7) / 8;
+      uint32_t nl = 0;
+      __shared__ uint32_t nlow;  // listed blocks below 65536: blist is ascending, so they are its prefix
+      if (tid == 0) nlow = 0;
+      __syncthreads();
+      for (int base = 0; base < nb; base += kSelChunk) {
+        const int b0 = base + tid * kSelPer;
+        uint32_t m[16], sel = 0;
+        load16<kL2>(bmax, b0, nb, m);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) sel |= (uint32_t)(m[j] && (m[j] >> 5) >= bin) << j;
+        uint32_t tot, o = nl + block_excl_scan(__popc(sel), tmp, &tot);
+        for (uint32_t t = sel; t; t &= t - 1)
+          if (o < (uint32_t)cap) {
+            const uint32_t blk = b0 + __ffs(t) - 1;
+            if (blk < 65536u) atomicAdd(&nlow, 1u);
+            blist[o++] = (uint16_t)(blk & 0xFFFFu);
+          }
+        nl += tot;
+      }
+      __syncthreads();
+      nl = min(nl, (uint32_t)cap);
+      for (uint32_t base = 0; base < nl; base += kSelThreads) {  // a thread: a listed block's keys
+        const uint32_t i = base + tid;
+        const int i0 = i < nl ? (int)((blist[i] | (i >= nlow ? 0x10000u : 0u)) * 8) : 0;
+        uint32_t k[8] = {}, c = 0;
+        if (i < nl) {
+          load8<kL2>(row, i0, k);
+#pragma unroll
+          for (int j = 0; j < 8; ++j) c += k[j] && (k[j] >> 5) >= bin;
+        }
+        uint32_t tot, o = nc + block_excl_scan(c, tmp, &tot);
+        if (i < nl) {
+#pragma unroll
+          for (int j = 0; j < 8; ++j) take(k[j], i0 + j, o);
+        }
+        nc += tot;
+      }
+    } else {
+      for (int base = 0; base < n; base += kSelChunk) {
+        int i0 = base + tid * kSelPer;
+        uint32_t k[16], c = 0;
+        load16<kL2>(row, i0, n, k);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) c += k[j] && (k[j] >> 5) >= bin;
+        uint32_t tot, o = nc + block_excl_scan(c, tmp, &tot);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) take(k[j], i0 + j, o);
+        nc += tot;
+      }
+    }
+    __syncthreads();
+    threshold_key(h2, bin, above, K, info);
+    nc = min(nc, (uint32_t)cap);
+    uint32_t theta = info[2], need = info[3], per = (nc + kSelThreads - 1) / kSelThreads;
+    uint32_t c0 = min(nc, tid * per), c1 = min(nc, c0 + per), gt = 0, eq = 0;
+    for (uint32_t i = c0; i < c1; ++i) {
+      gt += ckey[i] > theta;
+      eq += ckey[i] == theta;
+    }
+    uint32_t tot, p = block_excl_scan(gt << 16 | eq, tmp, &tot);
+    uint32_t tie = p & 0xffff, o = (p >> 16) + min(tie, need);
+    for (uint32_t i = c0; i < c1; ++i) {
+      uint32_t k = ckey[i];
+      if (k > theta || (k == theta && tie++ < need)) {
+        opos[o] = scan_pos(a, r, cidx[i], lo);
+        if (okey) okey[o] = (uint16_t)k;
+        ++o;
+      }
+    }
+  } else if (K > 0) {
+    uint32_t bin = info[0], above = info[1];
+    if (n <= kSelChunk) {
+      // Single-pass register-resident selection (eliminates 2nd SMEM/global scan for n <= 16384!)
+      const int i0 = tid * kSelPer;
+      uint32_t k[16];
+      load16<kL2>(row, i0, n, k);
+#pragma unroll
+      for (int j = 0; j < 16; ++j)
+        if (k[j] && (k[j] >> 5) == bin) atomicAdd(&h2[k[j] & 31], 1u);
+      __syncthreads();
+      threshold_key(h2, bin, above, K, info);
+      const uint32_t theta = info[2], need = info[3];
+      uint32_t gt = 0, eq = 0;
+#pragma unroll
+      for (int j = 0; j < 16; ++j) {
+        gt += k[j] > theta;
+        eq += k[j] == theta;
+      }
+      uint32_t tot, p = block_excl_scan(gt << 16 | eq, tmp, &tot);
+      uint32_t tie = p & 0xffff;
+      uint32_t o = (p >> 16) + min(tie, need);
+#pragma unroll
+      for (int j = 0; j < 16; ++j) {
+        if (k[j] > theta || (k[j] == theta && tie++ < need)) {
+          opos[o] = scan_pos(a, r, i0 + j, lo);
+          if (okey) okey[o] = (uint16_t)k[j];
+          ++o;
+        }
+      }
+    } else {
+      for (int base = 0; base < n; base += kSelChunk) {
+        uint32_t k[16];
+        load16<kL2>(row, base + tid * kSelPer, n, k);
+#pragma unroll
+        for (int j = 0; j < 16; ++j)
+          if (k[j] && (k[j] >> 5) == bin) atomicAdd(&h2[k[j] & 31], 1u);
+      }
+      __syncthreads();
+      threshold_key(h2, bin, above, K, info);
+      uint32_t theta = info[2], need = info[3], sel_base = 0, tie_base = 0;
+      for (int base = 0; base < n; base += kSelChunk) {
+        int i0 = base + tid * kSelPer;
+        uint32_t k[16];
+        load16<kL2>(row, i0, n, k);
+        uint32_t gt = 0, eq = 0;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+          gt += k[j] > theta;
+          eq += k[j] == theta;
+        }
+        uint32_t tot, p = block_excl_scan(gt << 16 | eq, tmp, &tot);
+        uint32_t tie = tie_base + (p & 0xffff);
+        uint32_t o = sel_base + (p >> 16) + min(tie, need);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+          bool take = k[j] > theta || (k[j] == theta && tie++ < need);
+          if (take) {
+            opos[o] = scan_pos(a, r, i0 + j, lo);
+            if (okey) okey[o] = (uint16_t)k[j];
+            ++o;
+          }
+        }
+        sel_base += tot >> 16;
+        tie_base += tot & 0xffff;
+      }
+    }
+  }
+  for (int i = K + tid; i < a.kmax; i += kSelThreads) {
+    opos[i] = -1;
+    if (okey) okey[i] = 0;
+  }
+}
+
+// Row r's selection by the 1024 threads of a CTA: a pass over its keys for the histogram, then select_bins.
+template <bool kL2>
+__device__ __forceinline__ void select_row(const SelectArgs& a, int r) {
+  __shared__ uint32_t hist[2048];
+  int tid = threadIdx.x;
+  const uint16_t* row = a.keys + (size_t)r * a.keys_stride;
+  int lo = 0, n = a.n;
+  if (n < 0) {
+    Range d = dense_range(a.pos, session_last(a.slot, a.rows, r), a.ratio, a.part, a.nparts);
+    lo = d.lo;
+    n = (d.hi - d.lo + a.unit - 1) / a.unit;
+  }
+  hist[tid] = 0;
+  hist[tid + 1024] = 0;
+  __syncthreads();
+  const int lane = tid & 31;
+  for (int base = 0; base < n; base += kSelChunk) {
+    uint32_t k[16];
+    load16<kL2>(row, base + tid * kSelPer, n, k);
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+      const uint32_t kj = k[j];
+      if (kj) {
+        const uint32_t b = kj >> 5;
+        const uint32_t m = __match_any_sync(__activemask(), b);
+        if (__ffs(m) - 1 == lane) atomicAdd(&hist[b], (uint32_t)__popc(m));
+      }
+    }
+  }
+  __syncthreads();
+  select_bins<kL2>(a, r, lo, n, hist[2047 - 2 * tid], hist[2046 - 2 * tid]);
+}
+
+__global__ void __launch_bounds__(kSelThreads) select_kernel(SelectArgs a) { select_row<false>(a, blockIdx.x); }
+
+// Fast prefill selection from precomputed L2-resident histograms gh ([rows][2048], self-zeroed) + 8-key bmax:
+// 32 KB smem (kHistCand = 4096) allows 2 CTAs/SM and cuts key reads 21x at 1M context (bit-exact with select_row).
+constexpr int kHistCand = 4096, kHistBmax = 2 * kSelChunk;
+__global__ void __launch_bounds__(kSelThreads)
+select_from_hist_kernel(SelectArgs a, uint32_t* gh, const uint16_t* bkeys, int bkeys_stride) {
+  __shared__ uint16_t ckey[kHistCand];
+  __shared__ uint32_t cidx[kHistCand];
+  __shared__ uint16_t blist[kHistCand];
+  const int r = blockIdx.x, tid = threadIdx.x;
+  uint32_t* row_gh = gh + (size_t)r * 2048;
+  const uint32_t top = __ldcg(row_gh + 2047 - 2 * tid);
+  const uint32_t next = __ldcg(row_gh + 2046 - 2 * tid);
+  row_gh[2047 - 2 * tid] = 0;
+  row_gh[2046 - 2 * tid] = 0;
+  int lo = 0, n = a.n;
+  if (n < 0) {
+    Range d = dense_range(a.pos, session_last(a.slot, a.rows, r), a.ratio, a.part, a.nparts);
+    lo = d.lo;
+    n = (d.hi - d.lo + a.unit - 1) / a.unit;
+  }
+  const uint16_t* bmax =
+      (bkeys && n > kHistBmax && (n + 7) / 8 <= 131072) ? bkeys + (size_t)r * bkeys_stride : nullptr;
+  select_bins<false>(a, r, lo, n, top, next, kHistCand, ckey, cidx, bmax, blist);
+}
+
+// ---- the fused decode path ----------------------------------------------------------------------
+// index_q_prep + index_score + index_topk in one launch: grid (CTAs of 2048 scan positions, rows). Every CTA
+// prepares its row's 32 queries (warp h: head h, as q_prep_kernel) while its tiles' keys load, scores as
+// score_kernel, and the last CTA of the row to finish runs the selection(s) over the row's keys.
+constexpr int kFusedPos = kSelThreads / 32 * kScoreTiles * 16;
+struct IndexFusedArgs {
+  const uint16_t* iq_pre;
+  const float* wproj;
+  const float2* table;
+  ScoreArgs sc;          // q, qsc and w unused
+  SelectArgs top, pool;  // pool.out_pos null: no pool
+  int* counters;
+};
+template <bool kSlots>  // a slot table (ScoreArgs::slot); without one, the code of one session
+__global__ void __launch_bounds__(kSelThreads) index_fused_kernel(IndexFusedArgs a) {
+  __shared__ __align__(16) uint8_t sq[kIdxHeads][64];
+  __shared__ uint32_t ssc[kIdxHeads];
+  __shared__ float sw[kIdxHeads];
+  __shared__ int last;
+  pdl_trigger();
+  pdl_wait();
+  const ScoreArgs& s = a.sc;
+  int r = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  int lo = 0, n;
+  if (s.blocks) {
+    n = s.nblocks * 8;
+  } else {
+    Range d = dense_range(s.pos, kSlots ? session_last(s.slot, s.rows, r) : s.rows - 1, s.ratio, s.part, s.nparts);
+    lo = d.lo;
+    n = d.hi - d.lo;
+  }
+  int base = blockIdx.x * kFusedPos, p = s.pos[r];
+  if (base < n) {
+    const int* blist = s.blocks ? s.blocks + (size_t)r * s.nblocks : nullptr;
+    const uint32_t e0 = kSlots ? keys_of(s, r) : 0u;
+    const int i0_0 = base + (warp * kScoreTiles) * 16;
+    TileKeys k0;
+    if (i0_0 < n) k0 = load_tile(s, e0, blist, i0_0, n, lo, lane);
+    q_prep_head(a.iq_pre + ((size_t)r * kIdxHeads + warp) * kIdxDim, a.wproj[(size_t)r * kIdxHeads + warp], p,
+                a.table, lane, sq[warp], &ssc[warp], &sw[warp], nullptr);
+    __syncthreads();
+    int len = (p + 1) / s.ratio;
+    uint16_t* krow = s.keys + (size_t)r * s.keys_stride;
+    uint16_t* brow = s.bkeys ? s.bkeys + (size_t)r * s.bkeys_stride : nullptr;
+    if (i0_0 < n) score_tile_row(k0, sq, ssc, sw, len, i0_0, lo, krow, brow, lane);
+#pragma unroll 1
+    for (int tile = 1; tile < kScoreTiles; ++tile) {
+      const int i0 = base + (warp * kScoreTiles + tile) * 16;
+      if (i0 < n) {
+        const TileKeys kt = load_tile(s, e0, blist, i0, n, lo, lane);
+        score_tile_row(kt, sq, ssc, sw, len, i0, lo, krow, brow, lane);
+      }
+    }
+  }
+  __threadfence();
+  __syncthreads();
+  if (threadIdx.x == 0) last = atomicAdd(a.counters + r, 1) == (int)gridDim.x - 1;
+  __syncthreads();
+  if (!last) return;
+  __threadfence();
+  select_row<true>(a.top, r);
+  if (a.pool.out_pos) {
+    __syncthreads();
+    select_row<true>(a.pool, r);
+  }
+  if (threadIdx.x == 0) a.counters[r] = 0;
+}
+
+// ---- the decode step's dense scans ------------------------------------------------------------------
+// index_fused over a whole dense scan for all the rows of a decode or verify step in one grid of one CTA per
+// SM, whatever the context: the CTAs split the work by the scan length the positions give, so one launch (one
+// graph) serves every context. They take the scan's chunks of kDensePos positions in turn. A chunk's keys
+// are loaded once (the next chunk's while this one is scored) and scored for every row of the CTA's row
+// group: all the rows, unless the scan has too few chunks to give each SM two, when the rows are split into
+// groups (dense_per; CTA b: group b % groups, chunks b / groups + i * stride, CTAs past groups * stride
+// idle). Each CTA counts the keys (and for
+// the pool the block maxima, which every scan writes) it writes per row in histograms of key>>5 in shared
+// memory, then adds those to global ones. The last R CTAs to finish select a row each with select_bins from
+// the global histogram, gathering the candidates in shared memory when they fit (kDenseCand): for a long
+// scan, the top's from the keys of the blocks whose maxima reach the threshold bin.
+// Session slots (attn.h): a dense scan's sessions each take a share of the CTAs by their rows x chunks (at
+// least one) and split it as one session alone would; a block list's rows are on their own anyway. A row's
+// scan length is its session's, its keys its slot's.
+// 9..16 rows (B4): a group has at most kDenseRows rows, whose queries and histograms the CTA keeps in shared
+// memory at the group's own offsets; a session of more rows reads its keys once per group.
+constexpr int kDensePos = kSelThreads / 32 * 16;  // a chunk: one 16-position tile per warp
+constexpr int kDenseCand = 10240, kDenseBmax = 2 * kSelChunk;  // bmax gathers past kDenseBmax keys
+constexpr int kDenseHist = 32;  // scratch words: [0] CTAs done, [1] selecting CTAs done, [2] overflow barrier; then histograms
+constexpr int kDenseRows = kDecodeGroup;  // rows of a CTA's group
+constexpr size_t kDenseSmemScore = (size_t)kDenseRows * kIdxHeads * (64 + 8) + 2 * (size_t)kDenseRows * 4096;
+constexpr size_t kDenseSmem = kDenseSmemScore > (size_t)kDenseCand * 8 ? kDenseSmemScore : (size_t)kDenseCand * 8;
+constexpr int kWideMaxN = 32768;
+constexpr int kWide16kMaxN = 16384;  // 512-thread 2-CTA/SM SMEM fast-path (38.3 KB SMEM, REG=64, STACK=0)
+constexpr size_t kWide16kSmem = (size_t)kWide16kMaxN * 2 + 1024 * 4 + kIdxHeads * (64 + 8);  // wide 1-CTA/row SMEM fast-path max compressed keys (32K at r=1, 64K at r=2)
+constexpr size_t kOvOff = kDenseHist + 2 * (size_t)kMaxDecodeRows * 2048;
+constexpr int kOvCap = 1023;  // scratch[kOvOff] = count, scratch[kOvOff + 1 .. + kOvCap] = overflow row ids
+constexpr size_t kWideDenseNoPoolSmem = (size_t)kWideMaxN * 2 + 1024 * 4 + kIdxHeads * (64 + 8);
+constexpr size_t kWideDensePoolSmem = (size_t)kWideMaxN * 2 + (size_t)(kWideMaxN / 8) * 2 + 2 * 1024 * 4 + kIdxHeads * (64 + 8);
+
+// Rows per group: as few as the G CTAs have room for with up to two chunks each (a CTA preps its rows'
+// queries, about a chunk's scoring per row, so a second chunk costs less than more rows); all the rows once
+// the chunks fill the CTAs.
+__device__ __forceinline__ int dense_per(int rows, int chunks, int G) {
+  int per = 1;
+  while (per < rows && (chunks >= G || (rows + per - 1) / per * ((chunks + 1) / 2) > G)) ++per;
+  return per;
+}
+
+struct IndexDenseArgs {
+  const uint16_t* iq_pre;
+  const float* wproj;
+  const float2* table;
+  ScoreArgs sc;          // q, qsc, w, part/nparts and blocks unused
+  SelectArgs top, pool;  // pool.out_pos null: no pool
+  uint32_t* scratch;     // kDenseHist words, then [kRows][2048] histograms of the keys, then of the maxima
+  int cap;               // candidates select_bins may gather (kDenseCand; tests use fewer)
+};
+
+// A CTA's histogram word (bins 2j and 2j + 1, hist_add) into a global histogram at g = &hist[2j].
+__device__ __forceinline__ void hist_flush(uint32_t w, uint32_t* g) {
+  if (w & 0xffff) atomicAdd(g, w & 0xffff);
+  if (w >> 16) atomicAdd(g + 1, w >> 16);
+}
+
+__device__ __forceinline__ uint32_t ld_acquire(const uint32_t* p) {
+  uint32_t v;
+  asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+  return v;
+}
+
+// select_bins of row r (n keys) from its global histogram gh, which is left zero for the next launch.
+__device__ __forceinline__ void select_dense(const SelectArgs& a, int r, uint32_t* gh, int n, int cap, uint16_t* ckey,
+                                             uint32_t* cidx, const uint16_t* bmax, uint16_t* blist,
+                                             const uint16_t* row_override = nullptr) {
+  int tid = threadIdx.x;
+  uint32_t top = __ldcg(gh + 2047 - 2 * tid), next = __ldcg(gh + 2046 - 2 * tid);
+  gh[2047 - 2 * tid] = 0;
+  gh[2046 - 2 * tid] = 0;
+  select_bins<true>(a, r, 0, n, top, next, cap, ckey, cidx, bmax, blist, row_override);
+}
+
+// kSlots: a slot table (ScoreArgs::slot); without one, the code of one session. kRows: kDenseRows, or
+// kMaxDecodeRows (groups of at most kDenseRows rows, each at the start of the shared memory)
+template <bool kSlots, int kRows>
+__global__ void __launch_bounds__(kSelThreads) index_dense_kernel(IndexDenseArgs a) {
+  extern __shared__ __align__(16) uint8_t dsm[];
+  __shared__ int slen[kRows], sslot[kRows];  // each row's own scan length, and its slot
+  __shared__ int ticket;
+  __shared__ int s_cfg[7];  // CTA-uniform partition config: [0]=n, [1]=nchunks, [2]=stride, [3]=r0, [4]=r1, [5]=q0, [6]=c0
+  pdl_wait();
+  const ScoreArgs& s = a.sc;
+  const int R = s.rows, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const bool pool = a.pool.out_pos != nullptr;
+  if (tid < R) {  // once, for the partition, the key offsets and the selections' lengths below
+    slen[tid] = (s.pos[tid] + 1) / s.ratio;
+    if (kSlots) sslot[tid] = s.slot[tid];
+  }
+  __syncthreads();
+  // Wave 10B: bit-exact short-context fast-path — when every row in the launch has <= kmax valid compressed
+  // positions and callers do not request sort keys (out_key == nullptr), every valid position [0..slen[r]-1]
+  // is selected in ascending order with zero scoring/histograms/barrier. Dynamic on device pos[], graph-safe.
+  if (!a.top.out_key && (!pool || !a.pool.out_key)) {
+    int max_slen = 0;
+#pragma unroll
+    for (int r = 0; r < kRows; ++r)
+      if (r < R) max_slen = max(max_slen, slen[r]);
+    if (max_slen <= a.top.kmax) {
+      for (int r = (int)blockIdx.x; r < R; r += (int)gridDim.x) {
+        const int nr = slen[r];
+        int* opos = a.top.out_pos + (size_t)r * a.top.out_stride;
+        const int* rb = s.blocks ? s.blocks + (size_t)r * s.nblocks : nullptr;
+        for (int i = tid; i < a.top.kmax; i += kSelThreads) {
+          if (rb) {
+            const int b = (i >> 3) < s.nblocks ? rb[i >> 3] : -1;
+            const int p = b >= 0 ? b * 8 + (i & 7) : -1;
+            opos[i] = (p >= 0 && p < nr) ? p : -1;
+          } else {
+            opos[i] = i < nr ? i : -1;
+          }
+        }
+        if (pool) {
+          const int nb = (nr + 7) >> 3;
+          int* ppos = a.pool.out_pos + (size_t)r * a.pool.out_stride;
+          for (int i = tid; i < a.pool.kmax; i += kSelThreads) ppos[i] = i < nb ? i : -1;
+        }
+      }
+      pdl_trigger();
+      return;
+    }
+  }
+  auto last_of = [&](int r) {  // the last row of row r's session
+    if (kSlots)
+      while (r + 1 < R && sslot[r + 1] == sslot[r]) ++r;
+    else
+      r = R - 1;
+    return r;
+  };
+  uint8_t(*sq)[kIdxHeads][64] = reinterpret_cast<uint8_t(*)[kIdxHeads][64]>(dsm);  // [row][head]
+  uint32_t* ssc = reinterpret_cast<uint32_t*>(dsm + kDenseRows * kIdxHeads * 64);
+  float* sw = reinterpret_cast<float*>(ssc + kDenseRows * kIdxHeads);
+  uint32_t* hk = reinterpret_cast<uint32_t*>(sw + kDenseRows * kIdxHeads);  // [row][1024] (hist_add)
+  uint32_t* hb = hk + kDenseRows * 1024;
+  uint32_t* gk = a.scratch + kDenseHist;  // [row][2048]
+  uint32_t* gb = gk + kRows * 2048;
+  const int G = gridDim.x;
+  if (tid == 0) {
+    int s0 = 0, s1 = R, n = 0, Gs = G, bl = blockIdx.x;
+    if (s.blocks) {
+      n = s.nblocks * 8;
+    } else if (!kSlots || last_of(0) == R - 1) {
+      n = slen[R - 1];
+    } else {
+      int S = 0, W = 0;
+      for (int e, a0 = 0; a0 < R; a0 = e) {
+        e = last_of(a0) + 1;
+        ++S;
+        W += (e - a0) * ((slen[e - 1] + kDensePos - 1) / kDensePos);
+      }
+      Gs = 0;
+      for (int e, a0 = 0, off = 0; a0 < R; a0 = e, off += Gs) {
+        e = last_of(a0) + 1;
+        n = slen[e - 1];
+        Gs = 1 + (W ? (G - S) * ((e - a0) * ((n + kDensePos - 1) / kDensePos)) / W : 0);
+        if ((int)blockIdx.x < off + Gs) {
+          s0 = a0, s1 = e, bl = blockIdx.x - off;
+          break;
+        }
+        if (e == R) Gs = 0;
+      }
+    }
+    const int nchunks = (n + kDensePos - 1) / kDensePos, Rs = s1 - s0;
+    int per = s.blocks || !Gs ? 1 : dense_per(Rs, nchunks, Gs);
+    if (kRows > kDenseRows) per = min(per, kDenseRows);
+    const int groups = (Rs + per - 1) / per;
+    const int stride = max(1, min(nchunks, Gs / groups));
+    const int r0 = s0 + bl % groups * per, r1 = min(s1, r0 + per);
+    const int q0 = kRows > kDenseRows ? r0 : 0;
+    const int c0 = Gs && bl < groups * stride ? bl / groups : nchunks;
+    s_cfg[0] = n; s_cfg[1] = nchunks; s_cfg[2] = stride;
+    s_cfg[3] = r0; s_cfg[4] = r1; s_cfg[5] = q0; s_cfg[6] = c0;
+  }
+  __syncthreads();
+  if (s_cfg[6] < s_cfg[1] && s_cfg[3] < s_cfg[4]) {
+    const int r0 = s_cfg[3], r1 = s_cfg[4], q0 = s_cfg[5];
+    for (int i = (r0 - q0) * 1024 + tid; i < (r1 - q0) * 1024; i += kSelThreads) {
+      hk[i] = 0;
+      hb[i] = 0;
+    }
+    for (int r = r0; r < r1; ++r) {
+      const QIn qi = q_load(a.iq_pre + ((size_t)r * kIdxHeads + warp) * kIdxDim, s.pos[r], a.table, lane);
+      const float wq = a.wproj[r * kIdxHeads + warp];
+      q_prep_in(qi, wq, lane, sq[r - q0][warp], &ssc[(r - q0) * kIdxHeads + warp], &sw[(r - q0) * kIdxHeads + warp],
+                nullptr);
+    }
+    __syncthreads();
+    const int n = s_cfg[0], nchunks = s_cfg[1], stride = s_cfg[2];
+    const int* rb = s.blocks ? s.blocks + (size_t)r0 * s.nblocks : nullptr;
+    const uint32_t e0 = kSlots ? (uint32_t)sslot[r0] * s.slot_entries : 0u;
+    int c = s_cfg[6];
+    TileKeys cur = load_tile(s, e0, rb, c * kDensePos + warp * 16, n, 0, lane);
+    for (; c < nchunks; c += stride) {
+      const int i0 = c * kDensePos + warp * 16;
+      TileKeys nxt = cur;
+      if (c + stride < nchunks) nxt = load_tile(s, e0, rb, i0 + stride * kDensePos, n, 0, lane);
+      if (i0 < n)
+        for (int r = r0; r < r1; ++r)
+          score_tile_row(cur, sq[r - q0], ssc + (r - q0) * kIdxHeads, sw + (r - q0) * kIdxHeads, slen[r], i0, 0,
+                         s.keys + (size_t)r * s.keys_stride, s.bkeys ? s.bkeys + (size_t)r * s.bkeys_stride : nullptr, lane,
+                         hk + (r - q0) * 1024, pool ? hb + (r - q0) * 1024 : nullptr);
+      cur = nxt;
+    }
+    __syncthreads();
+    for (int r = r0; r < r1; ++r) {
+      hist_flush(hk[(r - q0) * 1024 + tid], gk + r * 2048 + 2 * tid);
+      if (pool) hist_flush(hb[(r - q0) * 1024 + tid], gb + r * 2048 + 2 * tid);
+    }
+  }
+  __threadfence();
+  __syncthreads();
+  if (tid == 0) ticket = atomicAdd(a.scratch, 1u);
+  __syncthreads();
+  const int S = min(G, R), first = ticket - (G - S);
+  if (first < 0) return;
+  if (tid == 0)
+    while (ld_acquire(a.scratch) < (uint32_t)G) __nanosleep(32);
+  __syncthreads();
+  __threadfence();
+  pdl_trigger();  // Bug #11 fix: only trigger dependents AFTER all G=48 CTAs have cleared the grid barrier
+  uint16_t* ckey = reinterpret_cast<uint16_t*>(dsm);
+  uint32_t* cidx = reinterpret_cast<uint32_t*>(dsm + kDenseCand * 2);
+  uint16_t* blist = reinterpret_cast<uint16_t*>(dsm + kDenseCand * 6);
+  for (int r = first; r < R; r += S) {
+    const int nr = s.blocks ? s.nblocks * 8 : slen[last_of(r)];  // the session's
+    select_dense(a.top, r, gk + r * 2048, nr, a.cap, ckey, cidx,
+                 nr > kDenseBmax ? s.bkeys + (size_t)r * s.bkeys_stride : nullptr, blist);
+    if (pool) {
+      __syncthreads();
+      select_dense(a.pool, r, gb + r * 2048, (nr + 7) / 8, a.cap, ckey, cidx, nullptr, nullptr);
+    }
+    __syncthreads();
+  }
+  if (tid == 0 && atomicAdd(a.scratch + 1, 1u) == (uint32_t)S - 1) {
+    a.scratch[0] = 0;
+    a.scratch[1] = 0;
+    __threadfence();
+  }
+}
+
+// 512-thread (16-warp) exclusive scan & SMEM selection for 2-CTA/SM wide 16K kernels (bit-exact with select_bins).
+__device__ __forceinline__ uint32_t block_excl_scan_512(uint32_t v, uint32_t* tmp, uint32_t* total) {
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  uint32_t x = v;
+#pragma unroll
+  for (int o = 1; o < 32; o <<= 1) {
+    const uint32_t y = __shfl_up_sync(0xffffffffu, x, o);
+    if (lane >= o) x += y;
+  }
+  if (lane == 31) tmp[warp] = x;
+  __syncthreads();
+  if (warp == 0) {
+    uint32_t w = (lane < 16) ? tmp[lane] : 0u;
+#pragma unroll
+    for (int o = 1; o < 16; o <<= 1) {
+      const uint32_t y = __shfl_up_sync(0xffffffffu, w, o);
+      if (lane >= o) w += y;
+    }
+    if (lane < 16) tmp[16 + lane] = w;
+  }
+  __syncthreads();
+  *total = tmp[31];
+  return (warp ? tmp[16 + warp - 1] : 0u) + x - v;
+}
+
+__device__ __forceinline__ void select_bins_512(const SelectArgs& a, int r, int n, const uint32_t* shist,
+                                                const uint16_t* skeys) {
+  __shared__ uint32_t h2[32], tmp[32], info[5];
+  const int tid = threadIdx.x;
+  if (tid < 32) h2[tid] = 0;
+  const uint32_t w0 = shist[1023 - 2 * tid], w1 = shist[1022 - 2 * tid];
+  const uint32_t c0 = w0 >> 16, c1 = w0 & 0xFFFFu, c2 = w1 >> 16, c3 = w1 & 0xFFFFu;
+  uint32_t total = 0;
+  const uint32_t pre = block_excl_scan_512(c0 + c1 + c2 + c3, tmp, &total);
+  const uint32_t K = min((uint32_t)a.kmax, total);
+  if (K > 0) {
+    if (pre < K && K <= pre + c0) { info[0] = 2047 - 4 * tid; info[1] = pre; info[4] = c0; }
+    else if (pre + c0 < K && K <= pre + c0 + c1) { info[0] = 2046 - 4 * tid; info[1] = pre + c0; info[4] = c1; }
+    else if (pre + c0 + c1 < K && K <= pre + c0 + c1 + c2) { info[0] = 2045 - 4 * tid; info[1] = pre + c0 + c1; info[4] = c2; }
+    else if (pre + c0 + c1 + c2 < K && K <= pre + c0 + c1 + c2 + c3) { info[0] = 2044 - 4 * tid; info[1] = pre + c0 + c1 + c2; info[4] = c3; }
+  }
+  __syncthreads();
+  int* opos = a.out_pos + (size_t)r * a.out_stride;
+  uint16_t* okey = a.out_key ? a.out_key + (size_t)r * a.out_stride : nullptr;
+  constexpr int kChunk512 = 512 * 16;  // 8192
+  if (K > 0) {
+    const uint32_t bin = info[0], above = info[1];
+    if (n <= kChunk512) {
+      const int i0 = tid * 16;
+      uint32_t k[16];
+      load16<false>(skeys, i0, n, k);
+#pragma unroll
+      for (int j = 0; j < 16; ++j)
+        if (k[j] && (k[j] >> 5) == bin) atomicAdd(&h2[k[j] & 31], 1u);
+      __syncthreads();
+      threshold_key(h2, bin, above, K, info);
+      const uint32_t theta = info[2], need = info[3];
+      uint32_t gt = 0, eq = 0;
+#pragma unroll
+      for (int j = 0; j < 16; ++j) { gt += k[j] > theta; eq += k[j] == theta; }
+      uint32_t tot, p = block_excl_scan_512(gt << 16 | eq, tmp, &tot);
+      uint32_t tie = p & 0xffff, o = (p >> 16) + min(tie, need);
+#pragma unroll
+      for (int j = 0; j < 16; ++j) {
+        if (k[j] > theta || (k[j] == theta && tie++ < need)) {
+          opos[o] = scan_pos(a, r, i0 + j, 0);
+          if (okey) okey[o] = (uint16_t)k[j];
+          ++o;
+        }
+      }
+    } else {
+      for (int base = 0; base < n; base += kChunk512) {
+        uint32_t k[16];
+        load16<false>(skeys, base + tid * 16, n, k);
+#pragma unroll
+        for (int j = 0; j < 16; ++j)
+          if (k[j] && (k[j] >> 5) == bin) atomicAdd(&h2[k[j] & 31], 1u);
+      }
+      __syncthreads();
+      threshold_key(h2, bin, above, K, info);
+      uint32_t theta = info[2], need = info[3], sel_base = 0, tie_base = 0;
+      for (int base = 0; base < n; base += kChunk512) {
+        const int i0 = base + tid * 16;
+        uint32_t k[16];
+        load16<false>(skeys, i0, n, k);
+        uint32_t gt = 0, eq = 0;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) { gt += k[j] > theta; eq += k[j] == theta; }
+        uint32_t tot, p = block_excl_scan_512(gt << 16 | eq, tmp, &tot);
+        uint32_t tie = tie_base + (p & 0xffff);
+        uint32_t o = sel_base + (p >> 16) + min(tie, need);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+          if (k[j] > theta || (k[j] == theta && tie++ < need)) {
+            opos[o] = scan_pos(a, r, i0 + j, 0);
+            if (okey) okey[o] = (uint16_t)k[j];
+            ++o;
+          }
+        }
+        sel_base += tot >> 16;
+        tie_base += tot & 0xffff;
+      }
+    }
+  }
+  for (int i = K + tid; i < a.kmax; i += 512) {
+    opos[i] = -1;
+    if (okey) okey[i] = 0;
+  }
+}
+
+// Wave 4B: 512-thread (2 CTAs/SM, 38.3 KB SMEM, REG=64, STACK=0) wide block-list scan for n <= 16384 (L24/28/32/36).
+template <bool kSlots>
+__global__ void __launch_bounds__(512, 2) index_blocks_wide_512_kernel(IndexDenseArgs a) {
+  extern __shared__ __align__(16) uint8_t dsm[];
+  pdl_wait();
+  const ScoreArgs& s = a.sc;
+  const int r = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int n = s.nblocks * 8;
+  const int n_pad = (n + 15) & ~15;
+  uint16_t* skeys = reinterpret_cast<uint16_t*>(dsm);
+  uint32_t* shist = reinterpret_cast<uint32_t*>(dsm + (size_t)n_pad * 2);
+  uint8_t(*sq)[64] = reinterpret_cast<uint8_t(*)[64]>(shist + 1024);
+  uint32_t* ssc = reinterpret_cast<uint32_t*>(sq + kIdxHeads);
+  float* sw = reinterpret_cast<float*>(ssc + kIdxHeads);
+  shist[tid] = 0;
+  shist[tid + 512] = 0;
+  const int p = s.pos[r];
+  const int len = (p + 1) / s.ratio;
+#pragma unroll
+  for (int hw = 0; hw < 2; ++hw) {
+    const int h = warp + hw * 16;
+    const QIn qi = q_load(a.iq_pre + ((size_t)r * kIdxHeads + h) * kIdxDim, p, a.table, lane);
+    q_prep_in(qi, a.wproj[(size_t)r * kIdxHeads + h], lane, sq[h], &ssc[h], &sw[h], nullptr);
+  }
+  __syncthreads();
+  const int* rb = s.blocks + (size_t)r * s.nblocks;
+  const uint32_t e0 = kSlots ? keys_of(s, r) : 0u;
+  constexpr int kPos512 = 16 * 16;  // 256
+  const int nchunks = (n + kPos512 - 1) / kPos512;
+  if (nchunks > 0) {
+    TileKeys cur = load_tile(s, e0, rb, warp * 16, n, 0, lane);
+    for (int c = 0; c < nchunks; ++c) {
+      const int i0 = c * kPos512 + warp * 16;
+      TileKeys nxt = cur;
+      if (c + 1 < nchunks) nxt = load_tile(s, e0, rb, i0 + kPos512, n, 0, lane);
+      if (i0 < n) score_tile_row(cur, sq, ssc, sw, len, i0, 0, skeys, nullptr, lane, shist, nullptr);
+      cur = nxt;
+    }
+  }
+  __syncthreads();
+  select_bins_512(a.top, r, n, shist, skeys);
+  pdl_trigger();
+}
+
+// Wave 4B: 512-thread (2 CTAs/SM, 38.3 KB SMEM, REG=64, STACK=0) wide dense SMEM scan for ratio>=2 !pool (L2/8/14).
+// Rows with len > 16384 overflow seamlessly to index_dense_overflow_kernel (bit-exact across all ctx up to 1M!).
+template <bool kSlots>
+__global__ void __launch_bounds__(512, 2) index_dense_wide_smem512_kernel(IndexDenseArgs a) {
+  extern __shared__ __align__(16) uint8_t dsm[];
+  const ScoreArgs& s = a.sc;
+  const int r = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int p = s.pos[r];
+  const int len = (p + 1) / s.ratio;
+  if (len > kWide16kMaxN) {
+    if (tid == 0) {
+      const uint32_t idx = atomicAdd(a.scratch + kOvOff, 1u);
+      a.scratch[kOvOff + 1 + idx] = (uint32_t)r;
+    }
+    return;
+  }
+  if (!a.top.out_key && len <= a.top.kmax) {
+    int* opos = a.top.out_pos + (size_t)r * a.top.out_stride;
+    for (int i = tid; i < a.top.kmax; i += 512) opos[i] = i < len ? i : -1;
+    return;
+  }
+  uint16_t* skeys = reinterpret_cast<uint16_t*>(dsm);
+  uint32_t* shk = reinterpret_cast<uint32_t*>(skeys + kWide16kMaxN);
+  uint8_t(*sq)[64] = reinterpret_cast<uint8_t(*)[64]>(shk + 1024);
+  uint32_t* ssc = reinterpret_cast<uint32_t*>(sq + kIdxHeads);
+  float* sw = reinterpret_cast<float*>(ssc + kIdxHeads);
+  shk[tid] = 0;
+  shk[tid + 512] = 0;
+#pragma unroll
+  for (int hw = 0; hw < 2; ++hw) {
+    const int h = warp + hw * 16;
+    const QIn qi = q_load(a.iq_pre + ((size_t)r * kIdxHeads + h) * kIdxDim, p, a.table, lane);
+    q_prep_in(qi, a.wproj[(size_t)r * kIdxHeads + h], lane, sq[h], &ssc[h], &sw[h], nullptr);
+  }
+  __syncthreads();
+  const uint32_t e0 = kSlots ? keys_of(s, r) : 0u;
+  constexpr int kPos512 = 16 * 16;  // 256
+  const int nchunks = (len + kPos512 - 1) / kPos512;
+  if (nchunks > 0) {
+    TileKeys cur = load_tile(s, e0, nullptr, warp * 16, len, 0, lane);
+    for (int c = 0; c < nchunks; ++c) {
+      const int i0 = c * kPos512 + warp * 16;
+      TileKeys nxt = cur;
+      if (c + 1 < nchunks) nxt = load_tile(s, e0, nullptr, i0 + kPos512, len, 0, lane);
+      if (i0 < len) score_tile_row(cur, sq, ssc, sw, len, i0, 0, skeys, nullptr, lane, shk, nullptr);
+      cur = nxt;
+    }
+  }
+  __syncthreads();
+  select_bins_512(a.top, r, len, shk, skeys);
+}
+
+// Wide block-list scan (rows > kMaxDecodeRows, layers 24/28/32/36): 1 CTA per row, 100% SMEM-resident
+// keys + histogram + selection. Zero global keys write/read, zero grid barriers, 100% SM saturation, bit-exact.
+template <bool kSlots>
+__global__ void __launch_bounds__(kSelThreads) index_blocks_wide_kernel(IndexDenseArgs a) {
+  extern __shared__ __align__(16) uint8_t dsm[];
+  pdl_wait();
+  const ScoreArgs& s = a.sc;
+  const int r = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int n = s.nblocks * 8;
+  const int n_pad = (n + 15) & ~15;
+  uint16_t* skeys = reinterpret_cast<uint16_t*>(dsm);
+  uint32_t* shist = reinterpret_cast<uint32_t*>(dsm + (size_t)n_pad * 2);
+  uint8_t(*sq)[64] = reinterpret_cast<uint8_t(*)[64]>(shist + 1024);
+  uint32_t* ssc = reinterpret_cast<uint32_t*>(sq + kIdxHeads);
+  float* sw = reinterpret_cast<float*>(ssc + kIdxHeads);
+  shist[tid] = 0;
+  const int p = s.pos[r];
+  const int len = (p + 1) / s.ratio;
+  {
+    const QIn qi = q_load(a.iq_pre + ((size_t)r * kIdxHeads + warp) * kIdxDim, p, a.table, lane);
+    q_prep_in(qi, a.wproj[(size_t)r * kIdxHeads + warp], lane, sq[warp], &ssc[warp], &sw[warp], nullptr);
+  }
+  __syncthreads();
+  const int* rb = s.blocks + (size_t)r * s.nblocks;
+  const uint32_t e0 = kSlots ? keys_of(s, r) : 0u;
+  const int nchunks = (n + kDensePos - 1) / kDensePos;
+  if (nchunks > 0) {
+    TileKeys cur = load_tile(s, e0, rb, warp * 16, n, 0, lane);
+    for (int c = 0; c < nchunks; ++c) {
+      const int i0 = c * kDensePos + warp * 16;
+      TileKeys nxt = cur;
+      if (c + 1 < nchunks) nxt = load_tile(s, e0, rb, i0 + kDensePos, n, 0, lane);
+      if (i0 < n) score_tile_row(cur, sq, ssc, sw, len, i0, 0, skeys, nullptr, lane, shist, nullptr);
+      cur = nxt;
+    }
+  }
+  __syncthreads();
+  const uint32_t hw = shist[1023 - tid];
+  select_bins<false>(a.top, r, 0, n, hw >> 16, hw & 0xFFFFu, 0, nullptr, nullptr, nullptr, nullptr, skeys);
+  pdl_trigger();
+}
+
+// Wide dense scan Launch 1 (rows > kMaxDecodeRows, layers 2/8/14/20): 1 CTA per row, 100% SMEM-resident
+// for every row with len <= kWideMaxN (32K at ratio=1, 64K at ratio=2 — all 223 small slots!).
+// Any row with len > kWideMaxN (rare 128K..1M big slot) appends its index to scratch[kOvOff] for Launch 2.
+template <bool kSlots, bool kPool>
+__global__ void __launch_bounds__(kSelThreads) index_dense_wide_smem_kernel(IndexDenseArgs a) {
+  extern __shared__ __align__(16) uint8_t dsm[];
+  const ScoreArgs& s = a.sc;
+  const int r = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int p = s.pos[r];
+  const int len = (p + 1) / s.ratio;
+  if (len > kWideMaxN) {
+    if (tid == 0) {
+      const uint32_t idx = atomicAdd(a.scratch + kOvOff, 1u);
+      a.scratch[kOvOff + 1 + idx] = (uint32_t)r;
+    }
+    return;
+  }
+  // Per-row bit-exact short-context fast path (zero scoring/histograms when all keys fit in kmax)
+  if (!a.top.out_key && (!kPool || !a.pool.out_key) && len <= a.top.kmax) {
+    int* opos = a.top.out_pos + (size_t)r * a.top.out_stride;
+    for (int i = tid; i < a.top.kmax; i += kSelThreads) opos[i] = i < len ? i : -1;
+    if constexpr (kPool) {
+      const int nb = (len + 7) >> 3;
+      int* ppos = a.pool.out_pos + (size_t)r * a.pool.out_stride;
+      for (int i = tid; i < a.pool.kmax; i += kSelThreads) ppos[i] = i < nb ? i : -1;
+    }
+    return;
+  }
+  uint16_t* skeys = reinterpret_cast<uint16_t*>(dsm);
+  uint16_t* sbkeys = kPool ? (skeys + kWideMaxN) : nullptr;
+  uint32_t* shk = reinterpret_cast<uint32_t*>(kPool ? (sbkeys + (kWideMaxN / 8)) : (skeys + kWideMaxN));
+  uint32_t* shb = kPool ? (shk + 1024) : nullptr;
+  uint8_t(*sq)[64] = reinterpret_cast<uint8_t(*)[64]>(kPool ? (shb + 1024) : (shk + 1024));
+  uint32_t* ssc = reinterpret_cast<uint32_t*>(sq + kIdxHeads);
+  float* sw = reinterpret_cast<float*>(ssc + kIdxHeads);
+  shk[tid] = 0;
+  if constexpr (kPool) shb[tid] = 0;
+  {
+    const QIn qi = q_load(a.iq_pre + ((size_t)r * kIdxHeads + warp) * kIdxDim, p, a.table, lane);
+    q_prep_in(qi, a.wproj[(size_t)r * kIdxHeads + warp], lane, sq[warp], &ssc[warp], &sw[warp], nullptr);
+  }
+  __syncthreads();
+  const uint64_t ef_pol = idx_l2_ef();
+  const uint32_t e0 = kSlots ? keys_of(s, r) : 0u;
+  const int nchunks = (len + kDensePos - 1) / kDensePos;
+  if (nchunks > 0) {
+    TileKeys cur = load_tile_ef(s, e0, nullptr, warp * 16, len, 0, lane, ef_pol);
+    for (int c = 0; c < nchunks; ++c) {
+      const int i0 = c * kDensePos + warp * 16;
+      TileKeys nxt = cur;
+      if (c + 1 < nchunks) nxt = load_tile_ef(s, e0, nullptr, i0 + kDensePos, len, 0, lane, ef_pol);
+      if (i0 < len) score_tile_row(cur, sq, ssc, sw, len, i0, 0, skeys, sbkeys, lane, shk, shb);
+      cur = nxt;
+    }
+  }
+  __syncthreads();
+  const uint32_t hw = shk[1023 - tid];
+  select_bins<false>(a.top, r, 0, len, hw >> 16, hw & 0xFFFFu, 0, nullptr, nullptr, nullptr, nullptr, skeys);
+  if constexpr (kPool) {
+    const int nb = (len + 7) >> 3;
+    if (!a.pool.out_key && nb <= a.pool.kmax) {
+      int* ppos = a.pool.out_pos + (size_t)r * a.pool.out_stride;
+      for (int i = tid; i < a.pool.kmax; i += kSelThreads) ppos[i] = i < nb ? i : -1;
+    } else {
+      __syncthreads();
+      const uint32_t bw = shb[1023 - tid];
+      select_bins<false>(a.pool, r, 0, nb, bw >> 16, bw & 0xFFFFu, 0, nullptr, nullptr, nullptr, nullptr, sbkeys);
+    }
+  }
+}
+
+// Wide dense scan Launch 2 (overflow handler for rows with len > kWideMaxN, e.g., 128K..1M big slot):
+// Instant ~1.5 us exit when ov_cnt == 0. When ov_cnt > 0, deterministically sorts ov_rows in SMEM
+// so consecutive rows of the same big session share a single DRAM key pass, then processes batches of <= 16
+// rows using the existing 16-row global keys/bkeys/scratch buffers. Zero pdl_trigger (Bug #11 safe!).
+template <bool kSlots>
+__global__ void __launch_bounds__(kSelThreads) index_dense_overflow_kernel(IndexDenseArgs a) {
+  extern __shared__ __align__(16) uint8_t dsm[];
+  __shared__ int s_ov[1024];
+  __shared__ int slen[kMaxDecodeRows], sslot[kMaxDecodeRows], sglob[kMaxDecodeRows];
+  __shared__ int s_cfg[7];
+  __shared__ uint32_t s_ov_cnt, s_ticket;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  if (tid == 0) s_ov_cnt = a.scratch[kOvOff];
+  __syncthreads();
+  const uint32_t ov_cnt = s_ov_cnt;
+  if (ov_cnt == 0u) return;
+
+  // Deterministic parallel bitonic sort of ov_rows[0..ov_cnt-1] ascending by row id (groups same-session rows)
+  uint32_t n2 = 1u;
+  while (n2 < ov_cnt) n2 <<= 1;
+  s_ov[tid] = ((uint32_t)tid < ov_cnt) ? (int)a.scratch[kOvOff + 1 + tid] : 0x7fffffff;
+  __syncthreads();
+  for (uint32_t k = 2u; k <= n2; k <<= 1) {
+    for (uint32_t j = k >> 1; j > 0u; j >>= 1) {
+      const uint32_t ixj = (uint32_t)tid ^ j;
+      if ((uint32_t)tid < n2 && ixj > (uint32_t)tid) {
+        const int va = s_ov[tid], vb = s_ov[ixj];
+        const bool asc = (((uint32_t)tid & k) == 0u);
+        if ((va > vb) == asc) {
+          s_ov[tid] = vb;
+          s_ov[ixj] = va;
+        }
+      }
+      __syncthreads();
+    }
+  }
+
+  const ScoreArgs& s = a.sc;
+  const bool pool = a.pool.out_pos != nullptr;
+  const int G = gridDim.x;
+  uint8_t(*sq)[kIdxHeads][64] = reinterpret_cast<uint8_t(*)[kIdxHeads][64]>(dsm);
+  uint32_t* ssc = reinterpret_cast<uint32_t*>(dsm + kDenseRows * kIdxHeads * 64);
+  float* sw = reinterpret_cast<float*>(ssc + kDenseRows * kIdxHeads);
+  uint32_t* hk = reinterpret_cast<uint32_t*>(sw + kDenseRows * kIdxHeads);
+  uint32_t* hb = hk + kDenseRows * 1024;
+  uint32_t* gk = a.scratch + kDenseHist;
+  uint32_t* gb = gk + kMaxDecodeRows * 2048;
+
+  uint32_t bi = 0u;
+  for (uint32_t b0 = 0u; b0 < ov_cnt; b0 += (uint32_t)kMaxDecodeRows, ++bi) {
+    const int m = (int)min((uint32_t)kMaxDecodeRows, ov_cnt - b0);
+    if (tid < m) {
+      const int gr = s_ov[b0 + tid];
+      sglob[tid] = gr;
+      slen[tid] = (s.pos[gr] + 1) / s.ratio;
+      if (kSlots) sslot[tid] = s.slot[gr];
+    }
+    __syncthreads();
+    auto last_of = [&](int lr) {
+      if (kSlots)
+        while (lr + 1 < m && sslot[lr + 1] == sslot[lr]) ++lr;
+      else
+        lr = m - 1;
+      return lr;
+    };
+    if (tid == 0) {
+      int s0 = 0, s1 = m, n = 0, Gs = G, bl = blockIdx.x;
+      if (!kSlots || last_of(0) == m - 1) {
+        n = slen[m - 1];
+      } else {
+        int S = 0, W = 0;
+        for (int e, a0 = 0; a0 < m; a0 = e) {
+          e = last_of(a0) + 1;
+          ++S;
+          W += (e - a0) * ((slen[e - 1] + kDensePos - 1) / kDensePos);
+        }
+        Gs = 0;
+        for (int e, a0 = 0, off = 0; a0 < m; a0 = e, off += Gs) {
+          e = last_of(a0) + 1;
+          n = slen[e - 1];
+          Gs = 1 + (W ? (G - S) * ((e - a0) * ((n + kDensePos - 1) / kDensePos)) / W : 0);
+          if ((int)blockIdx.x < off + Gs) {
+            s0 = a0, s1 = e, bl = blockIdx.x - off;
+            break;
+          }
+          if (e == m) Gs = 0;
+        }
+      }
+      const int nchunks = (n + kDensePos - 1) / kDensePos, Rs = s1 - s0;
+      int per = !Gs ? 1 : min(kDenseRows, dense_per(Rs, nchunks, Gs));
+      const int groups = (Rs + per - 1) / per;
+      const int stride = max(1, min(nchunks, Gs / groups));
+      const int r0 = s0 + bl % groups * per, r1 = min(s1, r0 + per);
+      const int c0 = Gs && bl < groups * stride ? bl / groups : nchunks;
+      s_cfg[0] = n; s_cfg[1] = nchunks; s_cfg[2] = stride;
+      s_cfg[3] = r0; s_cfg[4] = r1; s_cfg[5] = r0; s_cfg[6] = c0;
+    }
+    __syncthreads();
+    if (s_cfg[6] < s_cfg[1] && s_cfg[3] < s_cfg[4]) {
+      const int r0 = s_cfg[3], r1 = s_cfg[4], q0 = s_cfg[5];
+      for (int i = (r0 - q0) * 1024 + tid; i < (r1 - q0) * 1024; i += kSelThreads) {
+        hk[i] = 0;
+        hb[i] = 0;
+      }
+      for (int lr = r0; lr < r1; ++lr) {
+        const int gr = sglob[lr];
+        const QIn qi = q_load(a.iq_pre + ((size_t)gr * kIdxHeads + warp) * kIdxDim, s.pos[gr], a.table, lane);
+        q_prep_in(qi, a.wproj[(size_t)gr * kIdxHeads + warp], lane, sq[lr - q0][warp],
+                  &ssc[(lr - q0) * kIdxHeads + warp], &sw[(lr - q0) * kIdxHeads + warp], nullptr);
+      }
+      __syncthreads();
+      const int n = s_cfg[0], nchunks = s_cfg[1], stride = s_cfg[2];
+      const uint32_t e0 = kSlots ? (uint32_t)sslot[r0] * s.slot_entries : 0u;
+      int c = s_cfg[6];
+      TileKeys cur = load_tile(s, e0, nullptr, c * kDensePos + warp * 16, n, 0, lane);
+      for (; c < nchunks; c += stride) {
+        const int i0 = c * kDensePos + warp * 16;
+        TileKeys nxt = cur;
+        if (c + stride < nchunks) nxt = load_tile(s, e0, nullptr, i0 + stride * kDensePos, n, 0, lane);
+        if (i0 < n)
+          for (int lr = r0; lr < r1; ++lr)
+            score_tile_row(cur, sq[lr - q0], ssc + (lr - q0) * kIdxHeads, sw + (lr - q0) * kIdxHeads, slen[lr], i0, 0,
+                           s.keys + (size_t)lr * s.keys_stride, s.bkeys + (size_t)lr * s.bkeys_stride, lane,
+                           hk + (lr - q0) * 1024, pool ? hb + (lr - q0) * 1024 : nullptr);
+        cur = nxt;
+      }
+      __syncthreads();
+      for (int lr = r0; lr < r1; ++lr) {
+        hist_flush(hk[(lr - q0) * 1024 + tid], gk + lr * 2048 + 2 * tid);
+        if (pool) hist_flush(hb[(lr - q0) * 1024 + tid], gb + lr * 2048 + 2 * tid);
+      }
+    }
+    __threadfence();
+    __syncthreads();
+    const uint32_t target = (bi + 1u) * (uint32_t)G;
+    if (tid == 0) {
+      s_ticket = atomicAdd(a.scratch, 1u) - bi * (uint32_t)G;
+      while (ld_acquire(a.scratch) < target) __nanosleep(32);
+    }
+    __syncthreads();
+    __threadfence();
+    const int S = min(G, m);
+    if ((int)s_ticket < S) {
+      uint16_t* ckey = reinterpret_cast<uint16_t*>(dsm);
+      uint32_t* cidx = reinterpret_cast<uint32_t*>(dsm + kDenseCand * 2);
+      uint16_t* blist = reinterpret_cast<uint16_t*>(dsm + kDenseCand * 6);
+      for (int lr = (int)s_ticket; lr < m; lr += S) {
+        const int gr = sglob[lr];
+        const int nr = slen[last_of(lr)];
+        const uint16_t* krow = s.keys + (size_t)lr * s.keys_stride;
+        const uint16_t* brow = s.bkeys + (size_t)lr * s.bkeys_stride;
+        select_dense(a.top, gr, gk + lr * 2048, nr, a.cap, ckey, cidx, nr > kDenseBmax ? brow : nullptr, blist, krow);
+        if (pool) {
+          __syncthreads();
+          select_dense(a.pool, gr, gb + lr * 2048, (nr + 7) / 8, a.cap, ckey, cidx, nullptr, nullptr, brow);
+        }
+        __syncthreads();
+      }
+    }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+      atomicAdd(a.scratch + 1, 1u);
+      while (ld_acquire(a.scratch + 1) < target) __nanosleep(32);
+    }
+    __syncthreads();
+  }
+  if (tid == 0 && atomicAdd(a.scratch + 2, 1u) == (uint32_t)G - 1u) {
+    a.scratch[0] = 0u;
+    a.scratch[1] = 0u;
+    a.scratch[2] = 0u;
+    a.scratch[kOvOff] = 0u;
+    __threadfence();
+  }
+}
+
+// index_merge of one or two candidate sets (grid.y) in one launch
+__global__ void __launch_bounds__(kSelThreads) merge_kernel(SelectArgs a0, SelectArgs a1) {
+  pdl_trigger();
+  pdl_wait();
+  if (blockIdx.y == 0)
+    select_row<false>(a0, blockIdx.x);
+  else
+    select_row<false>(a1, blockIdx.x);
+}
+
+}  // namespace
+
+void index_q_prep(const uint16_t* iq_pre, const float* wproj, const int* pos, const float2* table, IndexQ q,
+                  uint16_t* debug_q, int rows, cudaStream_t s) {
+  q_prep_kernel<<<(rows * kIdxHeads + 3) / 4, 128, 0, s>>>(iq_pre, wproj, pos, table, q, debug_q, rows);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void index_score(const IndexQ& q, const int* pos, int rows, int ratio, IndexKeys ik, const IndexScan& scan,
+                 int max_scan, uint16_t* keys, int keys_stride, uint16_t* bkeys, int bkeys_stride, cudaStream_t s) {
+  int nscan = scan.blocks ? scan.nblocks * 8 : max_scan;
+  int padded = (nscan + kScorePos - 1) / kScorePos * kScorePos;
+  if (keys_stride < padded || (bkeys && (scan.blocks || bkeys_stride < padded / 8)) || ik.slot)
+    die("index_score: strides %d/%d for %d (or a slot table)", keys_stride, bkeys_stride, nscan);
+  ScoreArgs a{q.q, q.sc, q.w, pos, rows, ratio, ik.k, reinterpret_cast<const uint32_t*>(ik.sc), scan.part,
+              scan.nparts, scan.blocks, scan.nblocks, keys, keys_stride, bkeys, bkeys_stride, nullptr, 0};
+  if (scan.blocks || rows == 1) {
+    score_kernel<1><<<dim3(padded / kScorePos, rows), 128, 0, s>>>(a);
+  } else {
+    score_kernel<8><<<dim3(padded / kScorePos, (rows + 7) / 8), 128, 0, s>>>(a);
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+
+namespace {
+
+SelectArgs topk_args(const uint16_t* keys, int keys_stride, const int* pos, int rows, int ratio, const IndexScan& scan,
+                     bool pool, int kmax, int* out_pos, uint16_t* out_key, int out_stride) {
+  if (pool && scan.blocks) die("index_topk: the pool comes from a dense scan");
+  SelectArgs a{};
+  a.keys = keys;
+  a.keys_stride = keys_stride;
+  a.n = scan.blocks ? scan.nblocks * 8 : -1;
+  a.pos = pos;
+  a.rows = rows;
+  a.ratio = ratio;
+  a.part = scan.part;
+  a.nparts = scan.nparts;
+  a.unit = pool ? 8 : 1;
+  a.blocks = scan.blocks;
+  a.nblocks = scan.nblocks;
+  a.kmax = kmax;
+  a.out_pos = out_pos;
+  a.out_key = out_key;
+  a.out_stride = out_stride;
+  return a;
+}
+
+SelectArgs merge_args(const int* cand_pos, const uint16_t* cand_key, int n, int kmax, int* out_pos, uint16_t* out_key,
+                      int out_stride) {
+  if (n % 8) die("index_merge: n=%d", n);
+  SelectArgs a{};
+  a.keys = cand_key;
+  a.keys_stride = n;
+  a.n = n;
+  a.unit = 1;
+  a.cand = cand_pos;
+  a.cand_stride = n;
+  a.kmax = kmax;
+  a.out_pos = out_pos;
+  a.out_key = out_key;
+  a.out_stride = out_stride;
+  return a;
+}
+
+}  // namespace
+
+void index_topk(const uint16_t* keys, int keys_stride, const int* pos, int rows, int ratio, const IndexScan& scan,
+                int max_scan, bool pool, int kmax, int* out_pos, uint16_t* out_key, int out_stride, cudaStream_t s) {
+  (void)max_scan;
+  SelectArgs a = topk_args(keys, keys_stride, pos, rows, ratio, scan, pool, kmax, out_pos, out_key, out_stride);
+  select_kernel<<<rows, kSelThreads, 0, s>>>(a);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void index_topk_from_hist(const uint16_t* keys, int keys_stride, const uint16_t* bkeys, int bkeys_stride, uint32_t* gh,
+                          const int* pos, int rows, int ratio, const IndexScan& scan, int max_scan, bool pool,
+                          int kmax, int* out_pos, uint16_t* out_key, int out_stride, cudaStream_t s) {
+  (void)max_scan;
+  if (rows <= 0) return;
+  SelectArgs a = topk_args(keys, keys_stride, pos, rows, ratio, scan, pool, kmax, out_pos, out_key, out_stride);
+  select_from_hist_kernel<<<rows, kSelThreads, 0, s>>>(a, gh, bkeys, bkeys_stride);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void index_merge(const int* cand_pos, const uint16_t* cand_key, int n, int rows, int kmax, int* out_pos,
+                 uint16_t* out_key, int out_stride, cudaStream_t s) {
+  SelectArgs a = merge_args(cand_pos, cand_key, n, kmax, out_pos, out_key, out_stride);
+  select_kernel<<<rows, kSelThreads, 0, s>>>(a);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+// IndexKeys' slot stride in whole entries: k_stride = 64 x entries = 16 x sc_stride (each slot [entries][64] and
+// [entries][4])
+static int slot_entries(const IndexKeys& ik, const char* who) {
+  check_slots(ik, who);
+  return ik.slot ? (int)(ik.k_stride / 64) : 0;
+}
+
+void index_fused(const uint16_t* iq_pre, const float* wproj, const int* pos, const float2* table, int rows, int ratio,
+                 IndexKeys ik, const IndexScan& scan, int max_scan, uint16_t* keys, int keys_stride, uint16_t* bkeys,
+                 int bkeys_stride, IndexSel top, IndexSel pool, int* counters, bool pdl, cudaStream_t s) {
+  int nscan = scan.blocks ? scan.nblocks * 8 : max_scan;
+  int padded = (nscan + kScorePos - 1) / kScorePos * kScorePos;
+  if (keys_stride < padded || (bkeys && (scan.blocks || bkeys_stride < padded / 8)) || (pool.pos && !bkeys))
+    die("index_fused: strides %d/%d for %d", keys_stride, bkeys_stride, nscan);
+  IndexFusedArgs a{};
+  a.iq_pre = iq_pre;
+  a.wproj = wproj;
+  a.table = table;
+  a.sc = ScoreArgs{nullptr, nullptr, nullptr, pos, rows, ratio, ik.k, reinterpret_cast<const uint32_t*>(ik.sc),
+                   scan.part, scan.nparts, scan.blocks, scan.nblocks, keys, keys_stride, bkeys, bkeys_stride,
+                   ik.slot, slot_entries(ik, "index_fused")};
+  a.top = topk_args(keys, keys_stride, pos, rows, ratio, scan, false, top.kmax, top.pos, top.key, top.stride);
+  a.top.slot = ik.slot;
+  if (pool.pos) {
+    a.pool = topk_args(bkeys, bkeys_stride, pos, rows, ratio, scan, true, pool.kmax, pool.pos, pool.key, pool.stride);
+    a.pool.slot = ik.slot;
+  }
+  a.counters = counters;
+  launch(ik.slot ? index_fused_kernel<true> : index_fused_kernel<false>,
+         dim3(std::max(1, (nscan + kFusedPos - 1) / kFusedPos), rows), dim3(kSelThreads), 0, s, pdl, a);
+}
+
+size_t index_dense_scratch() { return (kOvOff + 1 + (size_t)kOvCap) * sizeof(uint32_t); }
+
+namespace {
+using DenseKernel = void (*)(IndexDenseArgs);
+DenseKernel dense_kernel(bool slots, int rows) {  // up to kDenseRows rows, the instances of before B4
+  if (rows > kDenseRows)
+    return slots ? index_dense_kernel<true, kMaxDecodeRows> : index_dense_kernel<false, kMaxDecodeRows>;
+  return slots ? index_dense_kernel<true, kDenseRows> : index_dense_kernel<false, kDenseRows>;
+}
+int dense_sms() {  // the SM count; also the kernels' shared memory limit, once (outside any graph capture)
+  static int sms = 0;
+  if (!sms) {
+    int dev = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+    for (bool slots : {false, true})
+      for (int rows : {kDenseRows, kMaxDecodeRows})
+        CUDA_CHECK(cudaFuncSetAttribute(dense_kernel(slots, rows), cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        (int)kDenseSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(index_blocks_wide_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    (int)kWideDenseNoPoolSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(index_blocks_wide_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    (int)kWideDenseNoPoolSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(index_blocks_wide_512_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    (int)kWide16kSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(index_blocks_wide_512_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    (int)kWide16kSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(index_dense_wide_smem512_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    (int)kWide16kSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(index_dense_wide_smem512_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    (int)kWide16kSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(index_dense_wide_smem_kernel<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    (int)kWideDenseNoPoolSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(index_dense_wide_smem_kernel<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    (int)kWideDenseNoPoolSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(index_dense_wide_smem_kernel<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    (int)kWideDensePoolSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(index_dense_wide_smem_kernel<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    (int)kWideDensePoolSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(index_dense_overflow_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    (int)kDenseSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(index_dense_overflow_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    (int)kDenseSmem));
+  }
+  return sms;
+}
+
+// ---- Wave 5 Phase G: Bounded per-slot/per-layer prev_topk ring for speculative k+1 KV-page L2 prefetch ----
+// Strictly bounded VRAM: 16 layers x 256 slots x 256 ints = 4.0 MiB (+ 64 KB meta), ~16 KB per active slot.
+int g_w5g_attn_pf_override = -1;  // -1: read DSGB10_KV_L2_PREFETCH (default 1), 0: off, 1: on
+
+__global__ void __launch_bounds__(w5g::kKvMaxLayers)
+    k_w5g_reset_slot(w5g::W5gKvSlotMeta* __restrict__ meta, int slot) {
+  const int L = (int)threadIdx.x;
+  if (L < w5g::kKvMaxLayers && slot >= 0 && slot < w5g::kKvMaxSlots) {
+    meta[(size_t)L * w5g::kKvMaxSlots + (size_t)slot] = w5g::W5gKvSlotMeta{0, -1, 1, 0u};
+  }
+}
+
+struct W5gKvLayerEntry {
+  const int* topk_ptr = nullptr;
+  const uint8_t* ckv_kv = nullptr;
+  const uint8_t* ckv_sc = nullptr;
+  size_t kv_stride = 0;
+  size_t sc_stride = 0;
+  int ckv_cap = 0;
+  int ratio = 1;
+  uint32_t epoch = 1;
+  bool explicit_bound = false;
+  bool prefetched_pending = false;
+};
+
+struct W5gKvRingMgr {
+  std::mutex mu;
+  int32_t* d_idx = nullptr;
+  w5g::W5gKvSlotMeta* d_meta = nullptr;
+  W5gKvLayerEntry layers[w5g::kKvMaxLayers]{};
+  int next_victim = 0;
+
+  bool ensure_alloc_locked(cudaStream_t s) {
+    if (d_idx && d_meta) return true;
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) return false;
+    const size_t idx_bytes =
+        (size_t)w5g::kKvMaxLayers * w5g::kKvMaxSlots * w5g::kKvPrevTopK * sizeof(int32_t);
+    const size_t meta_bytes =
+        (size_t)w5g::kKvMaxLayers * w5g::kKvMaxSlots * sizeof(w5g::W5gKvSlotMeta);
+    CUDA_CHECK(cudaMalloc(&d_idx, idx_bytes));
+    CUDA_CHECK(cudaMalloc(&d_meta, meta_bytes));
+    CUDA_CHECK(cudaMemsetAsync(d_meta, 0, meta_bytes, s));
+    return true;
+  }
+
+  static uint32_t bump_epoch(uint32_t e) {
+    ++e;
+    return e == 0u ? 1u : e;
+  }
+
+  int find_or_alloc_locked(const int* topk_ptr, bool& is_new) {
+    is_new = false;
+    for (int i = 0; i < w5g::kKvMaxLayers; ++i) {
+      if (layers[i].topk_ptr == topk_ptr) return i;
+    }
+    for (int i = 0; i < w5g::kKvMaxLayers; ++i) {
+      if (layers[i].topk_ptr == nullptr) {
+        is_new = true;
+        return i;
+      }
+    }
+    // Prefer evicting non-explicitly-bound entries first.
+    for (int k = 0; k < w5g::kKvMaxLayers; ++k) {
+      const int idx = (next_victim + k) % w5g::kKvMaxLayers;
+      if (!layers[idx].explicit_bound) {
+        next_victim = (idx + 1) % w5g::kKvMaxLayers;
+        is_new = true;
+        return idx;
+      }
+    }
+    const int idx = next_victim;
+    next_victim = (next_victim + 1) % w5g::kKvMaxLayers;
+    is_new = true;
+    return idx;
+  }
+
+  bool try_build_indexer_args(const int* topk_ptr, const int* pos, const int* slot, int rows, int ratio,
+                              int top_kmax, w5g::W5gKvPrefetchArgs& out_pf, w5g::W5gKvPrefetchArgs& out_rec,
+                              cudaStream_t s) {
+    std::lock_guard<std::mutex> lk(mu);
+    int lid = -1;
+    for (int i = 0; i < w5g::kKvMaxLayers; ++i) {
+      if (layers[i].topk_ptr == topk_ptr && layers[i].explicit_bound) {
+        lid = i;
+        break;
+      }
+    }
+    if (lid < 0) return false;
+    W5gKvLayerEntry& e = layers[lid];
+    if (!e.ckv_kv || !e.ckv_sc || e.ckv_cap < 8192) return false;
+    if (!ensure_alloc_locked(s)) return false;
+    out_pf = w5g::W5gKvPrefetchArgs{};
+    out_pf.ckv_kv = e.ckv_kv;
+    out_pf.ckv_sc = e.ckv_sc;
+    out_pf.kv_stride = e.kv_stride;
+    out_pf.sc_stride = e.sc_stride;
+    out_pf.ckv_cap = e.ckv_cap;
+    out_pf.max_slots = w5g::kKvMaxSlots;
+    out_pf.slot = slot;
+    out_pf.pos = pos;
+    out_pf.rows = rows;
+    out_pf.ratio = ratio > 0 ? ratio : e.ratio;
+    out_pf.ring_idx = d_idx;
+    out_pf.ring_meta = d_meta;
+    out_pf.layer_id = lid;
+    out_pf.layer_epoch = e.epoch;
+    out_pf.do_prefetch = 1;
+
+    out_rec = out_pf;
+    out_rec.cur_topk = topk_ptr;
+    out_rec.cur_kmax = top_kmax;
+    out_rec.cur_is_blocks = 0;
+    out_rec.do_prefetch = 0;
+
+    e.prefetched_pending = true;
+    return true;
+  }
+};
+
+W5gKvRingMgr& w5g_kv_ring() {
+  static W5gKvRingMgr mgr;
+  return mgr;
+}
+
+}  // namespace
+
+bool w5g_kv_prefetch_enabled() {
+  if (g_w5g_attn_pf_override >= 0) return g_w5g_attn_pf_override != 0;
+  static const bool on = [] {
+    const char* e = std::getenv("DSGB10_KV_L2_PREFETCH");
+    return !e || std::atoi(e) != 0;
+  }();
+  return on;
+}
+
+void w5g_set_kv_prefetch_override(int mode) { g_w5g_attn_pf_override = mode; }
+
+int w5g_kv_prefetch_bind_layer(const int* topk_ptr, const Compressed& ckv, int ratio, cudaStream_t s) {
+  if (!topk_ptr || !ckv.kv || !ckv.sc || ckv.cap <= 0) return -1;
+  auto& mgr = w5g_kv_ring();
+  std::lock_guard<std::mutex> lk(mgr.mu);
+  bool is_new = false;
+  const int lid = mgr.find_or_alloc_locked(topk_ptr, is_new);
+  W5gKvLayerEntry& e = mgr.layers[lid];
+  const bool changed = is_new || e.ckv_kv != ckv.kv || e.ckv_sc != ckv.sc || e.ckv_cap != ckv.cap ||
+                       e.kv_stride != ckv.kv_stride || e.sc_stride != ckv.sc_stride;
+  e.topk_ptr = topk_ptr;
+  e.ckv_kv = ckv.kv;
+  e.ckv_sc = ckv.sc;
+  e.kv_stride = ckv.kv_stride;
+  e.sc_stride = ckv.sc_stride;
+  e.ckv_cap = ckv.cap;
+  e.ratio = ratio > 0 ? ratio : 1;
+  e.explicit_bound = true;
+  e.prefetched_pending = false;
+  if (changed) e.epoch = W5gKvRingMgr::bump_epoch(e.epoch);
+  mgr.ensure_alloc_locked(s);
+  return lid;
+}
+
+void w5g_kv_prefetch_unbind_layer(const int* topk_ptr) {
+  if (!topk_ptr) return;
+  auto& mgr = w5g_kv_ring();
+  std::lock_guard<std::mutex> lk(mgr.mu);
+  for (int i = 0; i < w5g::kKvMaxLayers; ++i) {
+    if (mgr.layers[i].topk_ptr == topk_ptr) {
+      mgr.layers[i].explicit_bound = false;
+      mgr.layers[i].prefetched_pending = false;
+      mgr.layers[i].ckv_kv = nullptr;
+      mgr.layers[i].ckv_sc = nullptr;
+      mgr.layers[i].ckv_cap = 0;
+      mgr.layers[i].epoch = W5gKvRingMgr::bump_epoch(mgr.layers[i].epoch);
+    }
+  }
+}
+
+void w5g_kv_prefetch_reset_all() {
+  auto& mgr = w5g_kv_ring();
+  std::lock_guard<std::mutex> lk(mgr.mu);
+  for (int i = 0; i < w5g::kKvMaxLayers; ++i) {
+    mgr.layers[i].epoch = W5gKvRingMgr::bump_epoch(mgr.layers[i].epoch);
+    mgr.layers[i].prefetched_pending = false;
+  }
+}
+
+void w5g_kv_prefetch_reset_slot(int slot, cudaStream_t s) {
+  if (slot < 0 || slot >= w5g::kKvMaxSlots) return;
+  auto& mgr = w5g_kv_ring();
+  std::lock_guard<std::mutex> lk(mgr.mu);
+  if (!mgr.d_meta) return;
+  k_w5g_reset_slot<<<1, w5g::kKvMaxLayers, 0, s>>>(mgr.d_meta, slot);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+int w5g_kv_ring_prepare_sparse_attn(const Compressed& ckv, const int* topk_ptr, int rows, bool& out_already_prefetched,
+                                    uint32_t& out_epoch, int32_t*& out_idx, w5g::W5gKvSlotMeta*& out_meta,
+                                    int& out_ratio, cudaStream_t s) {
+  out_already_prefetched = false;
+  out_epoch = 0;
+  out_idx = nullptr;
+  out_meta = nullptr;
+  out_ratio = 1;
+  if (!topk_ptr || !ckv.kv || !ckv.sc || ckv.cap < 8192 || rows <= 0) return -1;
+  auto& mgr = w5g_kv_ring();
+  std::lock_guard<std::mutex> lk(mgr.mu);
+  if (!mgr.ensure_alloc_locked(s)) return -1;
+  bool is_new = false;
+  const int lid = mgr.find_or_alloc_locked(topk_ptr, is_new);
+  W5gKvLayerEntry& e = mgr.layers[lid];
+  const bool changed = is_new || e.ckv_kv != ckv.kv || e.ckv_sc != ckv.sc || e.ckv_cap != ckv.cap ||
+                       e.kv_stride != ckv.kv_stride || e.sc_stride != ckv.sc_stride;
+  e.topk_ptr = topk_ptr;
+  e.ckv_kv = ckv.kv;
+  e.ckv_sc = ckv.sc;
+  e.kv_stride = ckv.kv_stride;
+  e.sc_stride = ckv.sc_stride;
+  e.ckv_cap = ckv.cap;
+  if (changed) {
+    e.epoch = W5gKvRingMgr::bump_epoch(e.epoch);
+    e.prefetched_pending = false;
+  }
+  out_already_prefetched = e.prefetched_pending;
+  e.prefetched_pending = false;
+  out_epoch = e.epoch;
+  out_idx = mgr.d_idx;
+  out_meta = mgr.d_meta;
+  out_ratio = e.ratio > 0 ? e.ratio : 1;
+  return lid;
+}
+
+
+void index_dense(const uint16_t* iq_pre, const float* wproj, const int* pos, const float2* table, int rows, int ratio,
+                 IndexKeys ik, int max_scan, uint16_t* keys, int keys_stride, uint16_t* bkeys, int bkeys_stride,
+                 IndexSel top, IndexSel pool, uint32_t* scratch, bool pdl, cudaStream_t s, int cand) {
+  int padded = (max_scan + kScorePos - 1) / kScorePos * kScorePos;
+  if (rows < 1 || rows > kOvCap || keys_stride < padded || !bkeys || bkeys_stride < padded / 8 ||
+      bkeys_stride > 131072)  // select_bins lists blocks by 16-bit index plus a prefix split (17 bits)
+    die("index_dense: %d rows, strides %d/%d for %d", rows, keys_stride, bkeys_stride, max_scan);
+  const int sms = dense_sms();
+  const IndexScan whole{};
+  IndexDenseArgs a{};
+  a.iq_pre = iq_pre;
+  a.wproj = wproj;
+  a.table = table;
+  a.sc = ScoreArgs{nullptr, nullptr, nullptr, pos, rows, ratio, ik.k, reinterpret_cast<const uint32_t*>(ik.sc), 0, 1,
+                   nullptr, 0, keys, keys_stride, bkeys, bkeys_stride, ik.slot, slot_entries(ik, "index_dense")};
+  a.top = topk_args(keys, keys_stride, pos, rows, ratio, whole, false, top.kmax, top.pos, top.key, top.stride);
+  if (pool.pos)
+    a.pool = topk_args(bkeys, bkeys_stride, pos, rows, ratio, whole, true, pool.kmax, pool.pos, pool.key, pool.stride);
+  a.scratch = scratch;
+  a.cap = cand < 0 ? kDenseCand : std::min(cand, kDenseCand);
+  if (rows > kMaxDecodeRows) {
+    const bool has_pool = pool.pos != nullptr;
+    if (!has_pool && ratio >= 2) {
+      launch(ik.slot ? index_dense_wide_smem512_kernel<true> : index_dense_wide_smem512_kernel<false>,
+             dim3(rows), dim3(512), kWide16kSmem, s, false, a);
+    } else {
+      const size_t smem = has_pool ? kWideDensePoolSmem : kWideDenseNoPoolSmem;
+      auto k_smem = ik.slot
+                        ? (has_pool ? index_dense_wide_smem_kernel<true, true> : index_dense_wide_smem_kernel<true, false>)
+                        : (has_pool ? index_dense_wide_smem_kernel<false, true> : index_dense_wide_smem_kernel<false, false>);
+      launch(k_smem, dim3(rows), dim3(kSelThreads), smem, s, false, a);
+    }
+    launch(ik.slot ? index_dense_overflow_kernel<true> : index_dense_overflow_kernel<false>,
+           dim3(sms), dim3(kSelThreads), kDenseSmem, s, false, a);
+    return;
+  }
+  w5g::W5gKvPrefetchArgs pf_args{}, rec_args{};
+  const bool do_kv_pf = (w5g_kv_prefetch_enabled() && w5g_l2pf_kv_pages_impl != nullptr && top.pos != nullptr &&
+                         w5g_kv_ring().try_build_indexer_args(top.pos, pos, ik.slot, rows, ratio, top.kmax, pf_args,
+                                                              rec_args, s));
+  if (do_kv_pf) w5g_l2pf_kv_pages_impl(&pf_args, pdl ? 1 : 0, s);
+  launch(dense_kernel(ik.slot, rows), dim3(sms), dim3(kSelThreads), kDenseSmem, s, pdl, a);
+  if (do_kv_pf) w5g_l2pf_kv_pages_impl(&rec_args, pdl ? 1 : 0, s);
+}
+
+void index_dense_blocks(const uint16_t* iq_pre, const float* wproj, const int* pos, const float2* table, int rows,
+                        int ratio, IndexKeys ik, const int* blocks, int nblocks, uint16_t* keys, int keys_stride,
+                        IndexSel top, uint32_t* scratch, bool pdl, cudaStream_t s, int cand) {
+  if (rows < 1 || rows > kOvCap || !blocks || keys_stride < nblocks * 8 || nblocks * 8 > kDenseBmax)
+    die("index_dense_blocks: %d rows, %d blocks, stride %d", rows, nblocks, keys_stride);
+  const int sms = dense_sms();
+  IndexScan scan{};
+  scan.blocks = blocks;
+  scan.nblocks = nblocks;
+  IndexDenseArgs a{};
+  a.iq_pre = iq_pre;
+  a.wproj = wproj;
+  a.table = table;
+  a.sc = ScoreArgs{nullptr, nullptr, nullptr, pos, rows, ratio, ik.k, reinterpret_cast<const uint32_t*>(ik.sc), 0, 1,
+                   blocks, nblocks, keys, keys_stride, nullptr, 0, ik.slot, slot_entries(ik, "index_dense_blocks")};
+  a.top = topk_args(keys, keys_stride, pos, rows, ratio, scan, false, top.kmax, top.pos, top.key, top.stride);
+  a.scratch = scratch;
+  a.cap = cand < 0 ? kDenseCand : std::min(cand, kDenseCand);
+  if (rows > kMaxDecodeRows) {
+    const int n_pad = (nblocks * 8 + 15) & ~15;
+    const size_t smem = (size_t)n_pad * 2 + 1024 * 4 + kIdxHeads * (64 + 8);
+    if (nblocks * 8 <= kWide16kMaxN) {
+      launch(ik.slot ? index_blocks_wide_512_kernel<true> : index_blocks_wide_512_kernel<false>,
+             dim3(rows), dim3(512), smem, s, pdl, a);
+    } else {
+      launch(ik.slot ? index_blocks_wide_kernel<true> : index_blocks_wide_kernel<false>,
+             dim3(rows), dim3(kSelThreads), smem, s, pdl, a);
+    }
+    return;
+  }
+  w5g::W5gKvPrefetchArgs pf_args{}, rec_args{};
+  const bool do_kv_pf = (w5g_kv_prefetch_enabled() && w5g_l2pf_kv_pages_impl != nullptr && top.pos != nullptr &&
+                         w5g_kv_ring().try_build_indexer_args(top.pos, pos, ik.slot, rows, ratio, top.kmax, pf_args,
+                                                              rec_args, s));
+  if (do_kv_pf) w5g_l2pf_kv_pages_impl(&pf_args, pdl ? 1 : 0, s);
+  launch(dense_kernel(ik.slot, rows), dim3(sms), dim3(kSelThreads), kDenseSmem, s, pdl, a);
+  if (do_kv_pf) w5g_l2pf_kv_pages_impl(&rec_args, pdl ? 1 : 0, s);
+}
+
+void index_merge2(int rows, const int* cand_pos, const uint16_t* cand_key, int n, IndexSel top, const int* pcand_pos,
+                  const uint16_t* pcand_key, int pn, IndexSel pool, bool pdl, cudaStream_t s) {
+  SelectArgs a0 = merge_args(cand_pos, cand_key, n, top.kmax, top.pos, top.key, top.stride), a1 = a0;
+  if (pool.pos) a1 = merge_args(pcand_pos, pcand_key, pn, pool.kmax, pool.pos, pool.key, pool.stride);
+  launch(merge_kernel, dim3(rows, pool.pos ? 2 : 1), dim3(kSelThreads), 0, s, pdl, a0, a1);
+}
+
+}  // namespace attn

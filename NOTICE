@@ -40,3 +40,9 @@ Unchanged evaluator subset and license: vendor/hle-evaluator.
 The recipe MIT license does not relicense the evaluator or HLE dataset.
 Dataset access and terms: https://huggingface.co/datasets/cais/hle
 Dataset questions and answers are not distributed by this repository.
+
+Wave 5 trial engine under vendor/wave5: includes Copyright (c) 2026
+Bonelli Systems material and derivatives under MITNC-1.0, including Section 2.
+See vendor/wave5/NOTICE and vendor/wave5/LICENSE-BONELLI-MITNC for the full
+terms and credits. The repository's MIT recipe license does not relicense
+that combined trial source as unqualified MIT.
