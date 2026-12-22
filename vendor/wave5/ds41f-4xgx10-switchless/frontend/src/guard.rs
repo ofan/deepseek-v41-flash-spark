@@ -48,6 +48,8 @@ impl StopMatcher {
         (out, false)
     }
 
+    pub(crate) fn pending(&self) -> &str { &self.buf }
+
     /// End of the stream: the held-back tail is ordinary text after all.
     pub fn finish(&mut self) -> String {
         std::mem::take(&mut self.buf)

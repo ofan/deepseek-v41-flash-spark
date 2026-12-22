@@ -1912,6 +1912,12 @@ pub struct StreamParser {
 }
 
 impl StreamParser {
+    /// Only this phase emits both the argument prefix and successive value
+    /// bytes to the grammar observer before the DSML parameter is complete.
+    pub(crate) fn in_streamed_param_value(&self) -> bool {
+        matches!(self.phase, Phase::ParamStrValue)
+    }
+
     pub fn new(mode: ThinkingMode) -> Self {
         Self::with_tools(mode, true)
     }

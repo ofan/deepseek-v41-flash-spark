@@ -20,32 +20,34 @@ fn decode_dsml_to_arguments(args: &[(String, String, String)]) -> String {
     format!("{{{}}}", parts.join(", "))
 }
 
+fn parameter_body(s: &str) -> Option<&str> {
+    s.strip_suffix('<').or_else(|| s.strip_suffix("<\n"))
+}
+
 fn match_param(s: &str) -> Option<(String, String, String)> {
-    let rest = s.strip_prefix(" name=\"")?;
+    // Exact legacy form, including literal double quotes in a parameter name.
+    let rest = parameter_body(s)?.trim_start().strip_prefix("name=\"")?;
     let mut from = 0;
     while let Some(p) = rest[from..].find("\" string=\"") {
         let name_end = from + p;
         let after = &rest[name_end + 10..];
         for flag in ["true", "false"] {
             if let Some(v) = after.strip_prefix(flag).and_then(|x| x.strip_prefix("\">")) {
-                // lazy value up to a '<' that ends the string (or precedes a final newline)
-                let mut q = 0;
-                while let Some(k) = v[q..].find('<') {
-                    let at = q + k;
-                    if at + 1 == v.len() || (at + 2 == v.len() && v.ends_with('\n')) {
-                        return Some((
-                            rest[..name_end].to_string(),
-                            flag.to_string(),
-                            v[..at].to_string(),
-                        ));
-                    }
-                    q = at + 1;
-                }
+                return Some((rest[..name_end].into(), flag.into(), v.into()));
             }
         }
         from = name_end + 1;
     }
-    None
+    // Accept spacing the grammar observer already allows, without accepting
+    // extra/missing attributes, an ambiguous quoted name, or arbitrary flags.
+    fn ws(c: char) -> bool { matches!(c, ' ' | '\t' | '\r' | '\n') }
+    let (name, attrs) = rest.split_once('"')?;
+    let trimmed = attrs.trim_start_matches(ws);
+    if trimmed.len() == attrs.len() { return None; }
+    let (flag, tail) = trimmed.strip_prefix("string=\"")?.split_once('"')?;
+    if !matches!(flag, "true" | "false") { return None; }
+    let value = tail.trim_start_matches(ws).strip_prefix('>')?;
+    Some((name.into(), flag.into(), value.into()))
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -62,6 +64,8 @@ enum Phase {
 
 const DSML_OPEN: &str = "<｜DSML｜";
 const DSML_CLOSE: &str = "</｜DSML｜";
+const PARAM_CLOSE_MARKER: &str = "/｜DSML｜";
+pub(crate) const PARAM_CLOSE_NAMES: [&str; 2] = [" parameter", "parameter"];
 
 /// Incremental output protocol decoder. Markers are recognized at any position, including
 /// across UTF-8/token/chunk boundaries. Malformed protocol is never downgraded to API text.
@@ -235,6 +239,31 @@ impl AtomicParser {
     }
     fn control(&self, at: usize) -> bool {
         !self.strict_tokens || self.controls.contains(&(self.offset + at))
+    }
+    /// Only unresolved or committed close candidates are tracked. A genuine
+    /// DSML marker followed by a different word stays in the argument, just
+    /// as in the released parser; ordinary token spelling is never trusted.
+    pub(crate) fn parameter_close_tail<'a>(&'a self, held: &str) -> Option<std::borrow::Cow<'a, str>> {
+        use std::borrow::Cow;
+        if !self.strict_tokens || self.phase != Phase::Param {
+            return None;
+        }
+        self.buf.match_indices(PARAM_CLOSE_MARKER).filter_map(|(at, marker)| {
+            if !self.control(at + 1) || parameter_body(&self.buf[..at]).is_none() {
+                return None;
+            }
+            let visible = &self.buf[at + marker.len()..];
+            // StopMatcher may withhold ordinary bytes, but Gen flushes the
+            // boundary of every genuine DSML control token. Thus a withheld
+            // suffix can complete a visible marker, not introduce a new one.
+            let tail = if held.is_empty() { Cow::Borrowed(visible) }
+                else { Cow::Owned([visible, held].concat()) };
+            PARAM_CLOSE_NAMES.iter().any(|name|
+                name.starts_with(tail.as_ref()) || tail.starts_with(name)).then_some(tail)
+        }).next().filter(|tail| !PARAM_CLOSE_NAMES.iter().any(|name| {
+            tail.strip_prefix(name).and_then(|rest| rest.split_once('>'))
+                .is_some_and(|(before, _)| before.trim().is_empty())
+        }))
     }
     pub fn tool_calls_seen(&self) -> usize {
         self.calls
@@ -547,8 +576,7 @@ impl AtomicParser {
                         self.fail("invalid parameter close");
                         return;
                     }
-                    let segment = format!(" {}", self.buf[..p].trim_start());
-                    let Some((name, flag, value)) = match_param(&segment) else {
+                    let Some((name, flag, value)) = match_param(&self.buf[..p]) else {
                         self.fail("invalid tool parameter");
                         return;
                     };
@@ -713,6 +741,37 @@ mod tests {
             let (_, _, calls, e) = wire_run(&text, w, true);
             assert_eq!(calls.len(), 1);
             assert!(e.is_none());
+        }
+    }
+    #[test]
+    fn parameter_header_whitespace_without_attribute_repair() {
+        let valid = WIRE_CALL.replace("\" string=\"true\">", "\" \tstring=\"true\" >");
+        for width in 1..=valid.chars().count() {
+            let (_, _, calls, error) = wire_run(&valid, width, true);
+            assert_eq!(error, None);
+            assert_eq!(calls[0].1, "{\"cmd\": \"pwd\"}");
+        }
+        for invalid in [
+            WIRE_CALL.replace(" string=\"true\"", ""),
+            WIRE_CALL.replace(" string=\"true\"", "  string=\"maybe\""),
+            WIRE_CALL.replace(" string=\"true\"", "  bogus=\"true\"  string=\"true\""),
+            WIRE_CALL.replace("pwd</", "pwd/"),
+        ] {
+            let (_, _, calls, error) = wire_run(&invalid, 1, true);
+            assert!(calls.is_empty());
+            assert_eq!(error, Some("invalid tool parameter"));
+        }
+    }
+    #[test]
+    fn close_mask_requires_open_angle() {
+        for (prefix, valid) in [("</", true), ("<\n/", true), ("/", false)] {
+            let mut p = AtomicParser::with_prefill(ThinkingMode::Chat, true,
+                ToolPrefill::Invoke("exec_command".into()), true);
+            let mut deltas = Vec::new();
+            p.push_token("<｜DSML｜", false, true, false, &mut deltas);
+            p.push_token(&format!(" parameter name=\"cmd\" string=\"true\">pwd{prefix}｜DSML｜"), false, true, false, &mut deltas);
+            assert_eq!(p.parameter_close_tail("").is_some(), valid);
+            assert!(deltas.is_empty());
         }
     }
     #[test]

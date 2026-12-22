@@ -1832,6 +1832,25 @@ fn is_json_ws(b: u8) -> bool {
 }
 
 /// Fast, zero-dependency vocabulary byte table + prefix buckets for computing 4,040-word
+/// Whitespace before `>`; text after `>` belongs to the next parser state.
+/// A BPE token can end partway through a Unicode whitespace character.
+fn viable_close_suffix(bytes: &[u8]) -> bool {
+    let gt = bytes.iter().position(|&b| b == b'>');
+    let prefix = &bytes[..gt.unwrap_or(bytes.len())];
+    match std::str::from_utf8(prefix) {
+        Ok(s) => s.trim().is_empty(),
+        Err(e) if gt.is_none() && e.error_len().is_none() => {
+            let (complete, partial) = prefix.split_at(e.valid_up_to());
+            std::str::from_utf8(complete).is_ok_and(|s| s.trim().is_empty()) &&
+                ['\u{0085}', '\u{00a0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}',
+                 '\u{2003}', '\u{2004}', '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}',
+                 '\u{2009}', '\u{200a}', '\u{2028}', '\u{2029}', '\u{202f}', '\u{205f}', '\u{3000}']
+                    .into_iter().any(|c| c.encode_utf8(&mut [0; 4]).as_bytes().starts_with(partial))
+        }
+        Err(_) => false,
+    }
+}
+
 /// `kTokenMask` (`0x06`) allowed-token bitsets in sub-millisecond time.
 pub struct VocabMaskIndex {
     vocab_size: usize,
@@ -1844,6 +1863,8 @@ pub struct VocabMaskIndex {
     quote_or_bs_ids: Vec<u32>,
     dsml_close_tag: String,
     dsml_close_prefix_ids: Vec<u32>,
+    // One mask for each remaining name suffix, one terminator, one fresh marker.
+    dsml_parameter_close_masks: [std::sync::OnceLock<Option<Box<[u32]>>>; 11],
 }
 
 impl VocabMaskIndex {
@@ -1921,7 +1942,70 @@ impl VocabMaskIndex {
             quote_or_bs_ids,
             dsml_close_tag,
             dsml_close_prefix_ids,
+            dsml_parameter_close_masks: std::array::from_fn(|_| std::sync::OnceLock::new()),
         }
+    }
+
+    /// Protect a trusted parameter close without forcing an ambiguous marker
+    /// to become syntax. Before keyword commitment, remove only token pieces
+    /// that finish the keyword and already make its tail unrecoverable. After
+    /// commitment the released parser can accept only whitespace and `>`.
+    pub(crate) fn parameter_close_mask(&self, tail: &str, pending: &[u8]) -> Option<std::borrow::Cow<'_, [u32]>> {
+        use crate::dsml_atomic::PARAM_CLOSE_NAMES;
+        let name = PARAM_CLOSE_NAMES[1];
+        let tail_without_space = tail.strip_prefix(' ').unwrap_or(tail);
+        let phase = if tail.is_empty() { name.len() + 1 }
+            else if tail_without_space.starts_with(name) { name.len() }
+            else if name.starts_with(tail_without_space) { tail_without_space.len() }
+            else { return None; };
+        if phase == name.len() && !tail_without_space[name.len()..].trim().is_empty() {
+            return None;
+        }
+        if !pending.is_empty() {
+            // A pending UTF-8 byte before an ASCII keyword commits to data.
+            if phase != name.len() { return Some(std::borrow::Cow::Borrowed(&[])); }
+            return self.build_close_mask(phase, pending).map(|w| std::borrow::Cow::Owned(w.into_vec()));
+        }
+        self.dsml_parameter_close_masks[phase].get_or_init(|| self.build_close_mask(phase, &[]))
+            .as_deref().map(std::borrow::Cow::Borrowed)
+    }
+
+    fn build_close_mask(&self, phase: usize, pending: &[u8]) -> Option<Box<[u32]>> {
+        let [spaced, name] = crate::dsml_atomic::PARAM_CLOSE_NAMES.map(str::as_bytes);
+        let committed = name.len();
+        let start = committed + 1;
+        let cap = self.vocab_size.min(crate::protocol::TOKEN_MASK_VOCAB);
+        let mut words = vec![0u32; crate::protocol::TOKEN_MASK_WORDS];
+        if phase != committed {
+            for id in 0..cap { Self::set_bit(&mut words, id as u32); }
+        }
+        // The leading bytes of all whitespace accepted by Rust str::trim, or
+        // the terminator. Partial UTF-8 whitespace uses the same test below.
+        let first: &[u8] = if !pending.is_empty() { &(0x80..=0xbf).collect::<Vec<u8>>() }
+            else if phase == start { b" p" }
+            else if phase == committed { b"> \t\r\n\x0b\x0c\xc2\xe1\xe2\xe3" }
+            else { &name[phase..phase+1] };
+        let mut bytes = Vec::new();
+        for &b in first {
+            for &id in &self.first_byte[b as usize] {
+                let piece = self.token_bytes(id);
+                if phase == committed {
+                    if pending.is_empty() {
+                        if viable_close_suffix(piece) { Self::set_bit(&mut words, id); }
+                    } else {
+                        bytes.clear(); bytes.extend_from_slice(pending); bytes.extend_from_slice(piece);
+                        if viable_close_suffix(&bytes) { Self::set_bit(&mut words, id); }
+                    }
+                } else {
+                    let rem = if phase == start { piece.strip_prefix(spaced).or_else(|| piece.strip_prefix(name)) }
+                        else { piece.strip_prefix(&name[phase..]) };
+                    if rem.is_some_and(|suffix| !viable_close_suffix(suffix)) {
+                        words[id as usize >> 5] &= !(1u32 << (id & 31));
+                    }
+                }
+            }
+        }
+        non_empty_mask(words).map(Vec::into_boxed_slice)
     }
 
     #[inline]
