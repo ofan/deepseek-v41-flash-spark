@@ -584,6 +584,8 @@ pub struct Prepared {
     pub response_schema: Option<Arc<CompiledSchema>>,
     /// Compiled tool parameter schemas by tool name (populated ONLY when `strict_schema` is true).
     pub tool_schemas: HashMap<String, Arc<CompiledSchema>>,
+    /// Structural DSML permits also cover tools whose schemas do not compile.
+    pub structural_tool_gate: bool,
     /// Deterministic jump-forward prefix injected into Chat prompt & prepended to content (`-strict` only).
     pub jump_forward_prefix: String,
     /// Copy of input messages kept ONLY when `strict_schema` is true for 1-shot schema repair.
@@ -637,6 +639,7 @@ impl Prepared {
             strict_schema: self.strict_schema,
             response_schema: self.response_schema.clone(),
             tool_schemas: self.tool_schemas.clone(),
+            structural_tool_gate: self.structural_tool_gate,
             jump_forward_prefix: self.jump_forward_prefix.clone(),
             raw_messages_for_repair: None,
             collect_raw_logprobs: true,
@@ -1351,6 +1354,7 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
         strict_schema,
         response_schema,
         tool_schemas,
+        structural_tool_gate: cfg.encoding == Encoding::V41_1214 && tool_grammar_on,
         jump_forward_prefix,
         raw_messages_for_repair,
         collect_raw_logprobs: false,
@@ -1534,8 +1538,11 @@ fn validated_argument_fragments(mut args: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-fn grammar_gate_flag(p: &Prepared) -> u32 {
-    if p.tool_schemas.is_empty() { 0 } else { crate::protocol::FLAG_GRAMMAR_GATE }
+fn tool_gate(p: &Prepared, app: &App) -> bool {
+    !p.tool_schemas.is_empty() || (p.structural_tool_gate && app.think_end_id.is_some() && app.dsml_id.is_some())
+}
+fn grammar_gate_flag(p: &Prepared, app: &App) -> u32 {
+    if tool_gate(p, app) { crate::protocol::FLAG_GRAMMAR_GATE } else { 0 }
 }
 
 /// Incremental schema FSM: advisory JSON drafts or position-aligned tool mask permits.
@@ -1551,11 +1558,17 @@ struct StrictJumpForward {
     emit_dsml_hint: bool,
     fsm_logged: bool,
     emit_jf: bool,
+    tool_gate: bool,
 }
 
 impl StrictJumpForward {
+    #[cfg(test)]
     fn from_prepared(p: &Prepared) -> Option<Box<Self>> {
-        if p.response_schema.is_none() && p.tool_schemas.is_empty() {
+        Self::with_tool_gate(p, !p.tool_schemas.is_empty() || p.structural_tool_gate)
+    }
+
+    fn with_tool_gate(p: &Prepared, gate: bool) -> Option<Box<Self>> {
+        if p.response_schema.is_none() && !gate {
             return None;
         }
         let mut response_fsm = p.response_schema.as_ref().map(|s| JsonSchemaFsm::new((**s).clone()));
@@ -1575,7 +1588,8 @@ impl StrictJumpForward {
             last_dsml_hint: String::new(),
             emit_dsml_hint: p.strict_schema && !p.tool_schemas.is_empty(),
             fsm_logged: false,
-            emit_jf: p.strict_schema && p.tool_schemas.is_empty(),
+            emit_jf: p.strict_schema && !gate,
+            tool_gate: gate,
         }))
     }
 
@@ -1590,8 +1604,11 @@ impl StrictJumpForward {
         vocab_mask: &VocabMaskIndex,
         eos_ids: &[u32],
         raw_batch_has_tag: bool,
+        streaming_tool_value: bool,
+        parameter_close_tail: Option<&str>,
+        close_pending_utf8: &[u8],
         observed: u32,
-    ) -> bool {
+    ) -> Result<(), &'static str> {
         let exited_reasoning = self.was_in_reasoning && !in_reasoning;
         if exited_reasoning {
             self.was_in_reasoning = false;
@@ -1674,8 +1691,8 @@ impl StrictJumpForward {
             }
         }
 
-        if self.tool_schemas.is_empty() {
-            return true;  // advisory JSON jump-forward has no grammar gate
+        if !self.tool_gate {
+            return Ok(());  // advisory JSON jump-forward has no grammar gate
         }
         // Keep the strict-mode advisory wire contract. A 0x05 frame carries no
         // position acknowledgement, and the engine drops it for gated flights.
@@ -1695,7 +1712,21 @@ impl StrictJumpForward {
                 }
             }
         }
-        let mask = if in_reasoning || raw_batch_has_tag {
+        // Structural continuation must take precedence over the ordinary
+        // buffered-tag clear (including the turn which emitted the marker).
+        // Never turn an impossible structural state into an unmasked permit.
+        if let Some(tail) = parameter_close_tail {
+            let mask = vocab_mask.parameter_close_mask(tail, close_pending_utf8)
+                .ok_or("no valid token for DSML parameter close")?;
+            return engine.send_grammar_permit(req_id, observed, &mask).then_some(())
+                .ok_or("could not send grammar permit");
+        }
+        // A complete raw DSML scalar is sent to the JSON observer as e.g.
+        // `{"code": 731` (without a JSON comma yet), so the JSON FSM can still
+        // be in InNumber after DSML has already closed that parameter. Never
+        // apply its scalar mask to the next DSML parameter's header. Only
+        // streaming string values have a matching incremental observer.
+        let mask = if in_reasoning || raw_batch_has_tag || !streaming_tool_value {
             None
         } else {
             self.active_tool_fsm.as_ref().and_then(|(_, fsm)| {
@@ -1704,7 +1735,8 @@ impl StrictJumpForward {
                 })
             })
         };
-        engine.send_grammar_permit(req_id, observed, mask.as_deref().unwrap_or(&[]))
+        engine.send_grammar_permit(req_id, observed, mask.as_deref().unwrap_or(&[])).then_some(())
+            .ok_or("could not send grammar permit")
     }
 }
 
@@ -1974,7 +2006,7 @@ impl Gen {
                                 Some(ref id) => std::slice::from_ref(id),
                                 None => &[],
                             };
-                            if !jf.on_batch(
+                            if let Err(reason) = jf.on_batch(
                                 self.req_id,
                                 self.parser.in_reasoning(),
                                 if self.grammar_observer.is_some() { &self.grammar_deltas } else { &out[out_start..] },
@@ -1983,11 +2015,14 @@ impl Gen {
                                 self.app.cfg.encoding,
                                 self.app.vocab_mask(),
                                 eos_slice,
-                                batch_has_tag,
+                                batch_has_tag || !self.stopper.pending().is_empty(),
+                                self.grammar_observer.as_ref().is_some_and(StreamParser::in_streamed_param_value),
+                                self.parser.parameter_close_tail(self.stopper.pending()).as_deref(),
+                                self.dec.pending_bytes(),
                                 self.observed,
                             ) {
                                 self.app.engine.cancel(self.req_id);
-                                return Some(Err("could not send grammar permit".into()));
+                                return Some(Err(reason.into()));
                             }
                         }
                     }
@@ -2609,7 +2644,7 @@ async fn start_inner(app: &Arc<App>, p: &mut Prepared, pass: Option<Pass>) -> Re
     let want_engine_lp = p.logprobs || p.collect_raw_logprobs;
     let engine_n_top = if p.logprobs { p.top_logprobs } else { 0 }
         .max(if p.collect_raw_logprobs { p.raw_top_logprobs } else { 0 });
-    let base_flags = FLAG_KEEP | grammar_gate_flag(p)
+    let base_flags = FLAG_KEEP | grammar_gate_flag(p, &app)
         | if p.seed.is_some() { FLAG_SEED } else { 0 }
         | if want_engine_lp { FLAG_LOGPROBS } else { 0 }
         | if p.json_mode { crate::protocol::FLAG_EXACT } else { 0 }
@@ -2672,7 +2707,7 @@ async fn start_inner(app: &Arc<App>, p: &mut Prepared, pass: Option<Pass>) -> Re
         adaptive_samples_buf: Vec::new(),
         n_top_logprobs: p.top_logprobs,
         engine_n_top_logprobs: engine_n_top,
-        jump_forward: StrictJumpForward::from_prepared(p),
+        jump_forward: StrictJumpForward::with_tool_gate(p, tool_gate(p, &app)),
         reserve_left,
         max_tokens_total: p.max_tokens,
         strict_budget_cap,
@@ -2864,7 +2899,7 @@ async fn start_images(app: &Arc<App>, p: &mut Prepared, pass: Option<Pass>, info
         top_p: p.top_p,
         top_k: p.top_k,
         max_new_tokens: max_new,
-        flags: FLAG_KEEP | grammar_gate_flag(p)
+        flags: FLAG_KEEP | grammar_gate_flag(p, &app)
             | crate::protocol::FLAG_IMAGES
             | if p.seed.is_some() { FLAG_SEED } else { 0 }
             | if p.logprobs { FLAG_LOGPROBS } else { 0 }
@@ -2916,7 +2951,7 @@ async fn start_images(app: &Arc<App>, p: &mut Prepared, pass: Option<Pass>, info
         adaptive_samples_buf: Vec::new(),
         n_top_logprobs: p.top_logprobs,
         engine_n_top_logprobs: if p.logprobs { p.top_logprobs } else { 0 },
-        jump_forward: StrictJumpForward::from_prepared(p),
+        jump_forward: StrictJumpForward::with_tool_gate(p, tool_gate(p, &app)),
         reserve_left: 0,
         max_tokens_total: p.max_tokens,
         strict_budget_cap: None,
@@ -2932,7 +2967,7 @@ async fn start_images(app: &Arc<App>, p: &mut Prepared, pass: Option<Pass>, info
         cont_top_p: p.top_p,
         cont_top_k: p.top_k,
         cont_seed: p.seed,
-        cont_flags: FLAG_KEEP | grammar_gate_flag(p),
+        cont_flags: FLAG_KEEP | grammar_gate_flag(p, &app),
         observed: 0,
         loop_mode: p.loop_mode,
         cached_phase1: None,
@@ -3017,6 +3052,7 @@ async fn run_oneshot_repair_turn(
         strict_schema: false,
         response_schema: None,
         tool_schemas: HashMap::new(),
+        structural_tool_gate: false,
         jump_forward_prefix: String::new(),
         raw_messages_for_repair: None,
         collect_raw_logprobs: false,
@@ -3556,7 +3592,7 @@ fn start_forked_sibling(
         stop_ids.push(info.eos_id);
     }
     let engine_n_top = if p.logprobs { p.top_logprobs } else { 0 };
-    let base_flags = FLAG_KEEP | grammar_gate_flag(p)
+    let base_flags = FLAG_KEEP | grammar_gate_flag(p, &app)
         | FLAG_SEED
         | FLAG_LOGPROBS
         | if p.json_mode { crate::protocol::FLAG_EXACT } else { 0 }
@@ -3615,7 +3651,7 @@ fn start_forked_sibling(
         adaptive_samples_buf: Vec::new(),
         n_top_logprobs: p.top_logprobs,
         engine_n_top_logprobs: engine_n_top,
-        jump_forward: StrictJumpForward::from_prepared(p),
+        jump_forward: StrictJumpForward::with_tool_gate(p, tool_gate(p, &app)),
         reserve_left,
         max_tokens_total: max_new_override,
         strict_budget_cap,
@@ -5271,6 +5307,8 @@ fn anthropic_stream(app: Arc<App>, mut p: Prepared, req: Value, pass: Pass) -> R
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    include!("u10_close_gate_fixture.rs");
+    include!("report_status_replay.rs");
 
     pub(crate) fn cfg() -> ServerConfig {
         ServerConfig {

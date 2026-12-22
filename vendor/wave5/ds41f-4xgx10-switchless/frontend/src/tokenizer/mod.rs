@@ -743,6 +743,8 @@ pub struct StreamDecoder {
 }
 
 impl StreamDecoder {
+    pub(crate) fn pending_bytes(&self) -> &[u8] { &self.pending }
+
     pub fn push(&mut self, tok: &Tokenizer, id: u32, out: &mut String) {
         self.pending.extend_from_slice(tok.token_bytes(id));
         self.drain(out, false);
