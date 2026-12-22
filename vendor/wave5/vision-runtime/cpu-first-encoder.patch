@@ -1,0 +1,99 @@
+--- vision_encoder.py
++++ vision_encoder.py
+@@ -152,9 +152,16 @@
+     from safetensors import safe_open
+
+     t0 = time.time()
++    started = time.monotonic()
++
++    def stage(name):
++        log(f"vision-load stage={name} elapsed_s={time.monotonic() - started:.3f}")
++
++    stage("index:begin")
+     idx = json.load(open(os.path.join(a.model, "model.safetensors.index.json")))["weight_map"]
+     want = [k for k in idx if k.startswith(("vision.", "aligner.", "image_"))]
+     sd = {}
++    stage("tensors:begin")
+     for f in sorted({idx[k] for k in want}):
+         with safe_open(os.path.join(a.model, f), framework="pt", device="cpu") as h:
+             for k in want:
+@@ -162,13 +169,54 @@
+                     sd[k] = h.get_tensor(k)
+     if len(sd) != 266:
+         raise ValueError("native vision pack must contain exactly 266 tensors")
++    stage(f"tensors:end count={len(sd)}")
+     torch.set_default_dtype(torch.bfloat16)
+-    torch.set_default_device(a.device)  # as generate.py: the RoPE tables (get_vision_cos_sin) are made on it
++    # Initialize and strict-load on CPU, rather than blocking on a CPU-to-CUDA
++    # destination copy in every load_state_dict operation. Move complete modules
++    # without passing a dtype, preserving deliberate FP32 RMSNorm parameters.
++    torch.set_default_device("cpu")
++    stage("construct:begin")
+     vit, aligner = ViT(args), Aligner(args)
+-    vit.load_state_dict({k[len("vision."):]: v for k, v in sd.items() if k.startswith("vision.")}, strict=True)
+-    aligner.load_state_dict({k[len("aligner."):]: v for k, v in sd.items() if k.startswith("aligner.")}, strict=True)
++    stage("construct:end")
++
++    def load_progress(module, state, label):
++        # Hooks observe the existing strict load; they neither change tensors nor
++        # alter assignment semantics. Remove them even if loading fails.
++        handles = []
++        count = [0]
++        def progress(_module, _state_dict, prefix, *unused):
++            count[0] += 1
++            if count[0] == 1 or count[0] % 16 == 0:
++                stage(f"{label}:progress modules={count[0]} prefix={prefix!r}")
++        try:
++            for child in module.modules():
++                handles.append(child.register_load_state_dict_pre_hook(progress))
++            stage(f"{label}:begin")
++            module.load_state_dict(state, strict=True)
++            stage(f"{label}:end modules={count[0]}")
++        finally:
++            for handle in handles:
++                handle.remove()
++
++    load_progress(vit,{k[len("vision."):]: v for k, v in sd.items() if k.startswith("vision.")}, "vit")
++    load_progress(aligner, {k[len("aligner."):]: v for k, v in sd.items() if k.startswith("aligner.")}, "aligner")
++    if a.device == "cuda":
++        def check_headroom(label):
++            free, _ = torch.cuda.mem_get_info(0)
++            stage(f"{label} free_bytes={free}")
++            if free < 4 * 1024**3:
++                raise MemoryError("vision CUDA transfer below required 4 GiB of headroom")
++        check_headroom("cuda:before-vit")
++        vit.to(device=a.device)
++        check_headroom("cuda:after-vit")
++        aligner.to(device=a.device)
++        check_headroom("cuda:after-aligner")
++    # _encode also sets the calling thread's device for the reference RoPE tables.
++    torch.set_default_device(a.device)
+     vit.eval(), aligner.eval()
++    stage("delimiters:begin")
+     delim = {k: sd[k].to(a.device, torch.bfloat16) for k in ("image_start", "image_newline", "image_end")}
++    stage("delimiters:end")
+     _model = (vit, aligner, delim)
+     log(f"loaded {len(sd)} tensors in {time.time() - t0:.1f} s; cuda allocated {(torch.cuda.memory_allocated() / 2**30 if a.device == 'cuda' else 0):.2f} GiB")
+     return _model
+@@ -347,9 +395,15 @@
+         device = torch.cuda.current_device()
+         total = torch.cuda.get_device_properties(device).total_memory
+         torch.cuda.set_per_process_memory_fraction(min(1.0, MAX_CUDA_ALLOCATOR_BYTES / total), device)
+-    if os.environ.get("VISION_PRELOAD", "0") == "1":
+-        load()
+-    threading.Thread(target=unloader, daemon=True).start()
+-    srv = S((a.host, a.port), H)
+-    log(f"listening on {a.host}:{a.port}")
+-    srv.serve_forever()
++    # Reserve the port during preload, but do not listen or process requests
++    # until the required model load and the guard's activation check finish.
++    srv = S((a.host, a.port), H, bind_and_activate=False)
++    with srv:
++        srv.server_bind()
++        log(f"bound (not listening) on {a.host}:{a.port}")
++        if os.environ.get("VISION_PRELOAD", "0") == "1":
++            load()
++        srv.server_activate()
++        threading.Thread(target=unloader, daemon=True).start()
++        log(f"listening on {a.host}:{a.port}")
++        srv.serve_forever()

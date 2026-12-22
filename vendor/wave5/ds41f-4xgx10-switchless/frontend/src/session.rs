@@ -564,6 +564,18 @@ impl SessionTable {
         Ok((encoded.plan, encoded.released))
     }
 
+    /// Reserve from no base when requested, otherwise retain normal vision prefix matching.
+    pub fn plan_images_with_policy(
+        &mut self, expanded_ids: &[u32], img_sigs: &[(usize, u32, u64)], cold_kv: bool,
+    ) -> (Plan, Vec<u64>) {
+        if !cold_kv {
+            return self.plan_images(expanded_ids, img_sigs);
+        }
+        let (session_id, released) = self.reserve_fresh();
+        (Plan { session_id, base_session_id: 0, reused: 0, ids: expanded_ids.to_vec(),
+            matched: 0, shared: 0, common: 0 }, released)
+    }
+
     /// Choose the session for an image request by matching expanded token ids and collision-free
     /// image span signatures `(start, rows, hash)`. Text-only sessions may be forked (reusing a
     /// shared system prompt prefix before the first image), never overwritten in place.
@@ -868,6 +880,48 @@ mod tests {
         t.sessions.get_mut(&plan.session_id).unwrap().t_used = 1;
         assert_eq!(t.save(&path, 3600), Ok(0));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn vision_kv_policy_keeps_default_reuse_and_cold_reserves_fresh() {
+        let mut t = SessionTable::new(8, 1 << 20);
+        let img = crate::vision::IMAGE_TOKEN_ID;
+        let mut prompt: Vec<u32> = (100..120).collect();
+        prompt.extend(std::iter::repeat(img).take(40));
+        prompt.extend([10, 11]);
+        let sig = [(20, 40, 123)];
+        let (first, _) = t.plan_images_with_policy(&prompt, &sig, false);
+        t.finish_images(first.session_id, &prompt, &sig, &[12]);
+        let mut followup = prompt.clone();
+        followup.extend([12, 13]);
+        let (default, _) = t.plan_images_with_policy(&followup, &sig, false);
+        assert_eq!(default.session_id, first.session_id);
+        assert_eq!(default.reused, prompt.len() + 1);
+        t.finish_images(default.session_id, &followup, &sig, &[14]);
+        let (cold, _) = t.plan_images_with_policy(&followup, &sig, true);
+        assert_ne!(cold.session_id, first.session_id);
+        assert_eq!(cold.base_session_id, 0);
+        assert_eq!(cold.reused, 0);
+        assert_eq!(cold.ids, followup);
+        assert!(t.sessions[&cold.session_id].busy);
+        t.finish_images(cold.session_id, &followup, &sig, &[14]);
+        assert!(!t.sessions[&cold.session_id].busy);
+    }
+
+    #[test]
+    fn vision_default_threshold_is_sixteen_tokens() {
+        for (shared, expected) in [(15, 0), (16, 16)] {
+            let mut t = SessionTable::new(8, 1 << 20);
+            let mut old: Vec<u32> = (100..100 + shared as u32).collect();
+            old.extend([1, 2, 3]);
+            let (base, _) = t.plan_images_with_policy(&old, &[], false);
+            t.finish_images(base.session_id, &old, &[], &[]);
+            let mut next = old[..shared].to_vec();
+            next.extend([4, 5, 6]);
+            let (plan, _) = t.plan_images_with_policy(&next, &[], false);
+            assert_eq!(plan.reused, expected);
+            assert_eq!(plan.base_session_id, if expected == 0 { 0 } else { base.session_id });
+        }
     }
 
     #[test]

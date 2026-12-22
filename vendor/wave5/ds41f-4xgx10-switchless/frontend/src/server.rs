@@ -93,6 +93,8 @@ pub struct ServerConfig {
     pub hold: Duration,
     /// vision: the image encoder's address (host:port); None: image input is refused as before
     pub vision_addr: Option<String>,
+    /// Start image requests with a fresh KV session; does not disable the ViT input cache.
+    pub cold_vision_kv: bool,
     /// vision: the most rows (image tokens) the images of one request may take together
     /// (--max-image-rows); memory on rank 0's box follows rows, not the number of images
     pub max_image_rows: usize,
@@ -2844,7 +2846,7 @@ async fn start_images(app: &Arc<App>, p: &mut Prepared, pass: Option<Pass>, info
         .zip(&enc.hashes)
         .map(|((&st, &r), &h)| (st as usize, r, h))
         .collect();
-    let (plan, released) = app.sessions.lock().unwrap().plan_images(&ids, &img_sigs);
+    let (plan, released) = app.sessions.lock().unwrap().plan_images_with_policy(&ids, &img_sigs, app.cfg.cold_vision_kv);
     for s in released {
         app.engine.release(s);
     }
@@ -5299,6 +5301,7 @@ pub(crate) mod tests {
             dump_dir: None,
             hold: Duration::from_secs(600),
             vision_addr: None,
+            cold_vision_kv: false,
             max_image_rows: crate::vision::DEFAULT_MAX_IMAGE_ROWS,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             max_image_rows_in_flight: crate::vision::DEFAULT_MAX_IMAGE_ROWS_IN_FLIGHT,
