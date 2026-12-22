@@ -1,0 +1,1213 @@
+// The step's sampling fused with its collective (ops.h sample). One block per row: the producer half
+// reduces this rank's 32320 logits of the row to a RowCand, the consumer half picks the token from the
+// four RowCands in rank order, so every rank picks the same one.
+#include <climits>
+#include <cstdio>
+#include <cstdlib>
+#include <cmath>
+
+#include "attn/launch.h"
+#include "comm/ring_dev.cuh"
+#include "common/check.h"
+#include "model/ops.h"
+#include "kernels/w5b_fidelity.cuh"
+#include "model/spec_batch.h"
+
+namespace model::ops {
+namespace {
+
+constexpr int kThreads = 1024;
+constexpr int kVec = kVocabPart / 4;  // float4 per row
+static_assert(kVocabPart % 4 == 0, "vocab part");
+static_assert(kVocabPart % 32 == 0, "vocab part mask align");
+
+// Nibble of the 32-bit mask word covering 4 contiguous vocab IDs [vocab0 + 4*vec_i .. +3].
+__device__ __forceinline__ uint32_t mask_nibble(const uint32_t* __restrict__ mask_ptr, int vocab0, int vec_i) {
+  const uint32_t mw = __ldg(&mask_ptr[(vocab0 >> 5) + (vec_i >> 3)]);
+  return mw >> ((vec_i & 7) << 2);
+}
+
+// Lowest set bit index (vocab ID) in a mask bitset, or -1 if empty. Cold fallback only.
+__device__ int first_allowed_token(const uint32_t* __restrict__ mask_ptr) {
+  for (int w = 0; w < kVocabMaskWords; ++w) {
+    const uint32_t mw = __ldg(&mask_ptr[w]);
+    if (mw != 0u) {
+      const int id = (w << 5) + (__ffs((int)mw) - 1);
+      if (id < kVocab) return id;
+    }
+  }
+  return -1;
+}
+
+struct RowCand {   // one rank's view of one row (scalar header first: 48 B = 3 uint4 chunks)
+  float m;         // max logit
+  int32_t mi;      // its lowest id
+  float z;         // sum of exp((l - m) / T') over the rank's logits (T' = T, or 1 when greedy)
+  float gv;        // Gumbel winner: l / T + g
+  int32_t gi;
+  float gl;        // its logit
+  float t;         // every logit left out of the candidates is <= t (-inf: none)
+  int32_t n;       // candidates
+  float dl;        // c1fast: the logit of row b + 1's draft when this rank holds its id (-inf: not here)
+  int32_t pad_[3];
+  float v[kCand];  // their logits, descending (ties: ascending id)
+  int32_t id[kCand];
+};
+static_assert(sizeof(RowCand) % 16 == 0 && offsetof(RowCand, v) == 48, "RowCand");
+constexpr int kHdrChunks = 3;  // scalar fields only (m, mi, z, gv, gi, gl, t, n, dl)
+constexpr int kHdr = 32;  // rank 0's 256-bit control words (slots 0..254 + pause bit 255), padded
+// a rank's contribution: the control word and a RowCand per block (RB = sample's max_rows: kLowRows or kMaxRows)
+template <int RB>
+constexpr uint32_t kBytes = kHdr + RB * sizeof(RowCand);
+constexpr int kChunks = sizeof(RowCand) / 16;
+
+__device__ __forceinline__ void wait_prev() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
+__device__ __forceinline__ void st_release_sys_u32(uint32_t* p, uint32_t v) {
+  asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+}
+
+using model::ops::mix64;
+using model::ops::gumbel_noise;
+__device__ __forceinline__ float unit(uint64_t h) { return model::ops::unit_f32(h); }
+
+__device__ __forceinline__ bool better(float a, int ia, float b, int ib) { return a > b || (a == b && ia < ib); }
+
+// Block reductions (fixed order, the result in every thread).
+__device__ void block_argmax(float& v, int& i, float* sv, int* si) {
+  for (int o = 16; o; o >>= 1) {
+    const float ov = __shfl_xor_sync(0xffffffffu, v, o);
+    const int oi = __shfl_xor_sync(0xffffffffu, i, o);
+    if (better(ov, oi, v, i)) v = ov, i = oi;
+  }
+  const int w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+  __syncthreads();
+  if ((threadIdx.x & 31) == 0) sv[w] = v, si[w] = i;
+  __syncthreads();
+  v = sv[0], i = si[0];
+  for (int k = 1; k < nw; ++k)
+    if (better(sv[k], si[k], v, i)) v = sv[k], i = si[k];
+  __syncthreads();
+}
+__device__ float block_sum(float v, float* sv) {
+  for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+  const int w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+  __syncthreads();
+  if ((threadIdx.x & 31) == 0) sv[w] = v;
+  __syncthreads();
+  float s = sv[0];
+  for (int k = 1; k < nw; ++k) s += sv[k];
+  __syncthreads();
+  return s;
+}
+__device__ float block_max(float v, float* sv) {
+  for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+  const int w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+  __syncthreads();
+  if ((threadIdx.x & 31) == 0) sv[w] = v;
+  __syncthreads();
+  float s = sv[0];
+  for (int k = 1; k < nw; ++k) s = fmaxf(s, sv[k]);
+  __syncthreads();
+  return s;
+}
+
+// Candidate bins: a logit l falls in bin floor((m - l) * 4) when that is below 256 (within 64 of the max).
+__device__ __forceinline__ int bin_of(float m, float l) {
+  const float d = (m - l) * 4.f;
+  return d < 256.f ? (int)d : 256;
+}
+
+// RB rows (the step's at most RB): the instance of kLowRows is the kernel of before B4, launch and bytes alike,
+// the one of kDecodeRows serves steps of 9..16 rows; both a block per row (G = RB). wide64: kMaxRows rows in G = 16
+// blocks (a kernel that waits must have every block resident), block g taking rows g, g + 16, .. in turn, each row
+// by the same arithmetic.
+template <int RB>
+constexpr int sample_grid() { return RB <= 16 ? RB : (RB % 32 == 0 ? 32 : 16); }
+constexpr int kRepRing = 2048;
+__device__ int32_t g_rep_tok[kMaxUnits][kRepRing];
+__device__ int32_t g_rep_pos[kMaxUnits][kRepRing];
+__device__ int32_t g_rep_start[kMaxUnits];
+__device__ int32_t g_rep_end[kMaxUnits];
+__device__ uint8_t g_rep_init[kMaxUnits];
+__device__ SpecVerdict g_samp_verdicts[kMaxSess];  // single-writer final block (zero per-thread stack)
+__device__ float g_samp_pmax[kMaxRows];            // Wave 5B: per-row top-1 probability for confidence-gated OEA
+
+template <int RB, bool W5B_OPT = false>
+__global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const float* logits, int vocab0,
+                                                     const StepIn* in, const uint64_t* ctl, SampleOut* outs,
+                                                     int32_t* fb, uint32_t* counter, SpecState* ss, float relax,
+                                                     float lpmin, float relax_maxt, float relax_tgap, int norep,
+                                                     float relax_b, float lpmin_b, int32_t* dsml_state,
+                                                     bool dsml_guard, bool think_guard, float think_gap,
+                                                     float think_lpmin, dsk::W5bOeaUnit* w5b_oea, int w5b_max_units,
+                                                     dsk::W5bSampCfg w5b,
+                                                     const uint32_t* mask_pool, int mask_slots) {
+  __shared__ float sv[32];
+  __shared__ int si[32];
+  __shared__ int hist[257];
+  __shared__ int s_n, s_b;
+  __shared__ float s_gl;
+  __shared__ float cv[kCand];
+  __shared__ int ci[kCand];
+  constexpr bool kWide = (RB == 0);
+  __shared__ RowCand all[kRanks];  // Wave 3B: single-row SMEM (2.24 KB vs 44.8+ KB; decoupled from kMaxRows)
+  __shared__ float uv[kRanks * kCand];
+  __shared__ int ui[kRanks * kCand];
+  __shared__ float all_dv[W5B_OPT ? kRanks : 1][W5B_OPT ? kCand : 1];
+  __shared__ float udv[W5B_OPT ? kRanks * kCand : 1];
+  __shared__ uint64_t s_ctl, s_ctl_hi, s_ctl2, s_ctl3, s_seq;
+
+  wait_prev();
+  const int t = threadIdx.x;
+  const int R = in->rows;
+  if (t == 0) s_seq = comm::next_seq(ch);
+  __syncthreads();
+  uint8_t* sb = comm::send_buf(ch, s_seq);
+  if (blockIdx.x == 0 && t == 0) {
+    const uint64_t c0 = ch.rank == 0 ? *reinterpret_cast<const volatile uint64_t*>(ctl) : 0ull;
+    const uint64_t c1 = ch.rank == 0 ? *reinterpret_cast<const volatile uint64_t*>(ctl + 1) : 0ull;
+    const uint64_t c2 = ch.rank == 0 ? *reinterpret_cast<const volatile uint64_t*>(ctl + 2) : 0ull;
+    const uint64_t c3 = ch.rank == 0 ? *reinterpret_cast<const volatile uint64_t*>(ctl + 3) : 0ull;
+    *reinterpret_cast<uint4*>(sb) = make_uint4((uint32_t)c0, (uint32_t)(c0 >> 32), (uint32_t)c1, (uint32_t)(c1 >> 32));
+    *reinterpret_cast<uint4*>(sb + 16) = make_uint4((uint32_t)c2, (uint32_t)(c2 >> 32), (uint32_t)c3, (uint32_t)(c3 >> 32));
+  }
+#define ROW_PARAMS                                                                                          \
+  const StepSamp sp = in->samp[min(max(b < R ? in->sess[b] : 0, 0), kMaxSess - 1)]; /* row b's session's */ \
+  const float T = sp.temperature;                                                                           \
+  const bool greedy = !(T > 0.f);                                                                           \
+  const float invT = greedy ? 1.f : 1.f / T;                                                                \
+  const int top_k = sp.top_k > 0 ? (sp.top_k & (kSampExact - 1)) : 0; /* couple+exact: flag bits are not top-k */ \
+  const bool gum = !greedy && sp.top_k > 0 && (sp.top_k & kSampGumbel) != 0;                                \
+  const bool force_exact = sp.top_k > 0 && (sp.top_k & kSampExact) != 0;                                    \
+  const bool trunc = !greedy && (top_k > 0 || sp.top_p < 1.f);                                              \
+  const int n_top = samp_n_top(sp.n_top);                                                                   \
+  const int mask_slot = (mask_pool && b < R) ? samp_mask_slot(sp.n_top) : -1;                               \
+  const bool has_mask = (mask_slot >= 0 && mask_slot < mask_slots);                                         \
+  const bool w5b_contrast = W5B_OPT && !has_mask && (w5b.contrast_alpha > 0.f && w5b.draft_logits != nullptr); \
+  const bool w5b_opt = W5B_OPT && (w5b_contrast || (!greedy && (w5b.edt_on || w5b.min_p > 0.f)));           \
+  const bool cand = trunc || n_top > 0 || w5b_opt;                                                          \
+  const int pos = in->pos[b];                                                                               \
+  (void)n_top, (void)mask_slot, (void)has_mask, (void)cand, (void)pos, (void)trunc, (void)gum,              \
+      (void)top_k, (void)force_exact, (void)w5b_contrast, (void)w5b_opt;
+  for (int b = blockIdx.x; b < (kWide ? min(max(in->rows, 1), kMaxRows) : RB); b += gridDim.x) {
+  ROW_PARAMS
+  RowCand* mine = reinterpret_cast<RowCand*>(sb + kHdr) + b;
+  if (b < R) {
+    const float4* l4 = reinterpret_cast<const float4*>(logits + (size_t)b * kVocabPart);
+    const uint32_t* mask_ptr = has_mask ? (mask_pool + (size_t)mask_slot * kVocabMaskWords) : nullptr;
+    if (mask_ptr) {
+      // Global all-zero mask check across all 4,040 words (16 KB, L1-resident): identical on all 4 ranks
+      // so an empty mask falls back safely to unmasked row logits without TP=4 divergence or NaN.
+      uint32_t any = 0u;
+      for (int w = t; w < kVocabMaskWords; w += kThreads) any |= __ldg(&mask_ptr[w]);
+      if (!__syncthreads_or(any != 0u)) mask_ptr = nullptr;
+    }
+    // the max and its lowest id; ids ascend within a thread (vector i covers ids 4i .. 4i + 3)
+    float m = -INFINITY;
+    int mi = INT_MAX;
+    if (!mask_ptr) {
+      for (int i = t; i < kVec; i += kThreads) {
+        const float4 q = l4[i];
+        const float e[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+        for (int c = 0; c < 4; ++c)
+          if (e[c] > m) m = e[c], mi = vocab0 + 4 * i + c;
+      }
+    } else {
+      for (int i = t; i < kVec; i += kThreads) {
+        const uint32_t mb = mask_nibble(mask_ptr, vocab0, i);
+        if ((mb & 0xFu) == 0u) continue;
+        const float4 q = l4[i];
+        const float e[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+          const float v = ((mb >> c) & 1u) ? e[c] : -INFINITY;
+          if (v > m) m = v, mi = vocab0 + 4 * i + c;
+        }
+      }
+    }
+    block_argmax(m, mi, sv, si);
+    // partition sum, and the Gumbel-max winner (noise hashed from the seed, position and id)
+    float z = 0.f, gv = -INFINITY, gl = 0.f;
+    int gi = INT_MAX;
+    const uint64_t base = mix64(sp.seed) ^ ((uint64_t)(uint32_t)pos * 0x9E3779B97F4A7C15ull);
+    if (!mask_ptr) {
+      for (int i = t; i < kVec; i += kThreads) {
+        const float4 q = l4[i];
+        const float e[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+          if (e[c] > -INFINITY) z += expf((e[c] - m) * invT);
+          if (!greedy) {
+            const int id = vocab0 + 4 * i + c;
+            const float g = e[c] > -INFINITY
+                                ? (e[c] * invT + gumbel_noise(mix64(base + (uint64_t)id * 0xD1B54A32D192ED03ull)))
+                                : -INFINITY;
+            if (g > gv) gv = g, gi = id, gl = e[c];
+          }
+        }
+      }
+    } else if (m > -INFINITY) {
+      for (int i = t; i < kVec; i += kThreads) {
+        const uint32_t mb = mask_nibble(mask_ptr, vocab0, i);
+        if ((mb & 0xFu) == 0u) continue;
+        const float4 q = l4[i];
+        const float e[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+          const float v = ((mb >> c) & 1u) ? e[c] : -INFINITY;
+          if (v > -INFINITY) z += expf((v - m) * invT);
+          if (!greedy) {
+            const int id = vocab0 + 4 * i + c;
+            const float g = v > -INFINITY
+                                ? (v * invT + gumbel_noise(mix64(base + (uint64_t)id * 0xD1B54A32D192ED03ull)))
+                                : -INFINITY;
+            if (g > gv) gv = g, gi = id, gl = v;
+          }
+        }
+      }
+    }
+    z = block_sum(z, sv);
+    if (!greedy) {
+      const int my = gi;
+      const float myl = gl;
+      block_argmax(gv, gi, sv, si);
+      if (my == gi) s_gl = myl;
+    }
+    // candidates: the logits of the best bins that together hold at most kCand
+    float tcut = -INFINITY;
+    int nc = 0;
+    if (cand && m > -INFINITY) {
+      for (int k = t; k < 257; k += kThreads) hist[k] = 0;
+      if (t == 0) s_n = 0;
+      __syncthreads();
+      for (int i0 = 0; i0 < kVec; i0 += kThreads) {  // whole warps in step (__match_any_sync)
+        const int i = i0 + t;
+        const float4 q = i < kVec ? l4[i] : make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+        float e[4] = {q.x, q.y, q.z, q.w};
+        if (mask_ptr && i < kVec) {
+          const uint32_t mb = mask_nibble(mask_ptr, vocab0, i);
+#pragma unroll
+          for (int c = 0; c < 4; ++c)
+            if (!((mb >> c) & 1u)) e[c] = -INFINITY;
+        }
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+          const int k = bin_of(m, e[c]);
+          // warp-aggregated: one atomic per distinct bin of the warp
+          const unsigned peers = __match_any_sync(0xffffffffu, k);
+          if (k < 256 && (t & 31) == __ffs(peers) - 1) atomicAdd(&hist[k], __popc(peers));
+        }
+      }
+      __syncthreads();
+      if (t == 0) {
+        int cum = 0, last = -1;
+        for (int k = 0; k < 256 && cum + hist[k] <= kCand; ++k) cum += hist[k], last = k;
+        s_b = last;
+      }
+      __syncthreads();
+      const int last = s_b;
+      float ex = -INFINITY;
+      for (int i = t; i < kVec; i += kThreads) {
+        const float4 q = l4[i];
+        float e[4] = {q.x, q.y, q.z, q.w};
+        if (mask_ptr) {
+          const uint32_t mb = mask_nibble(mask_ptr, vocab0, i);
+#pragma unroll
+          for (int c = 0; c < 4; ++c)
+            if (!((mb >> c) & 1u)) e[c] = -INFINITY;
+        }
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+          if (bin_of(m, e[c]) <= last) {
+            const int k = atomicAdd(&s_n, 1);
+            cv[k] = e[c];
+            ci[k] = vocab0 + 4 * i + c;
+          } else {
+            ex = fmaxf(ex, e[c]);
+          }
+        }
+      }
+      tcut = block_max(ex, sv);  // its barriers also publish cv, ci, s_n
+      nc = s_n;
+      if (t < nc) {  // sort by counting: rank = the candidates that come before
+        const float v = cv[t];
+        const int id = ci[t];
+        int rk = 0;
+        for (int k = 0; k < nc; ++k) rk += better(cv[k], ci[k], v, id);
+        mine->v[rk] = v;
+        mine->id[rk] = id;
+        if constexpr (W5B_OPT) {
+          if (w5b_contrast) {
+            const size_t cand_tail = kHdr + (size_t)(kWide ? min(max(in->rows, 1), kMaxRows) : RB) * sizeof(RowCand);
+            float* ddst = reinterpret_cast<float*>(sb + cand_tail) + (size_t)b * kCand;
+            ddst[rk] = w5b.draft_logits[(size_t)b * kVocabPart + (id - vocab0)];
+          }
+        }
+      }
+    }
+    __syncthreads();
+    if (t == 0) {
+      float dl = -INFINITY;
+      const bool is_batch = in->sbatch != 0;
+      const float eff_relax = is_batch ? relax_b : relax;
+      const bool relax_row = !force_exact && !has_mask && eff_relax > 0.f && (greedy || (relax_maxt > 0.f && T <= relax_maxt));
+      const bool has_next_draft = b + 1 < R && (!is_batch || in->sess[b + 1] == in->sess[b]);
+      if (relax_row && ss && in->spec == kSpecVerify && has_next_draft) {
+        const int d = in->tokens[b + 1];
+        if (d >= vocab0 && d < vocab0 + kVocabPart) dl = logits[(size_t)b * kVocabPart + (d - vocab0)];
+      }
+      mine->dl = dl;
+      mine->m = m, mine->mi = mi, mine->z = z;
+      mine->gv = gv, mine->gi = gi, mine->gl = greedy ? 0.f : s_gl;
+      mine->t = tcut, mine->n = nc;
+    }
+    if constexpr (W5B_OPT) {
+      if (w5b_contrast) {
+        const float4* d4 = reinterpret_cast<const float4*>(w5b.draft_logits + (size_t)b * kVocabPart);
+        float dm = -INFINITY;
+        for (int i = t; i < kVec; i += kThreads) {
+          const float4 dq = d4[i];
+          dm = fmaxf(dm, fmaxf(fmaxf(dq.x, dq.y), fmaxf(dq.z, dq.w)));
+        }
+        dm = block_max(dm, sv);
+        float dz = 0.f;
+        for (int i = t; i < kVec; i += kThreads) {
+          const float4 dq = d4[i];
+          if (dq.x > -INFINITY) dz += expf(dq.x - dm);
+          if (dq.y > -INFINITY) dz += expf(dq.y - dm);
+          if (dq.z > -INFINITY) dz += expf(dq.z - dm);
+          if (dq.w > -INFINITY) dz += expf(dq.w - dm);
+        }
+        dz = block_sum(dz, sv);
+        float z1 = z;
+        if (!greedy && invT != 1.f) {
+          z1 = 0.f;
+          for (int i = t; i < kVec; i += kThreads) {
+            const float4 q = l4[i];
+            if (q.x > -INFINITY) z1 += expf(q.x - m);
+            if (q.y > -INFINITY) z1 += expf(q.y - m);
+            if (q.z > -INFINITY) z1 += expf(q.z - m);
+            if (q.w > -INFINITY) z1 += expf(q.w - m);
+          }
+          z1 = block_sum(z1, sv);
+        }
+        if (t == 0) {
+          mine->pad_[0] = __float_as_int(dm);
+          mine->pad_[1] = __float_as_int(dz);
+          mine->pad_[2] = __float_as_int(z1);
+        }
+      }
+    }
+  } else if (t == 0) {
+    mine->m = -INFINITY, mine->mi = INT_MAX, mine->z = 0.f;
+    mine->gv = -INFINITY, mine->gi = INT_MAX, mine->gl = 0.f;
+    mine->t = -INFINITY, mine->n = 0;
+    mine->dl = -INFINITY;
+    mine->pad_[0] = __float_as_int(-INFINITY);
+    mine->pad_[1] = __float_as_int(0.f);
+    mine->pad_[2] = __float_as_int(0.f);
+  }
+  if constexpr (kWide) __syncthreads();  // wide: shared memory serves the next row
+  }
+  const int post_rows = kWide ? min(max(in->rows, 1), kMaxRows) : RB;
+  const uint32_t post_bytes = (uint32_t)(kHdr + (size_t)post_rows * sizeof(RowCand) +
+      ((W5B_OPT && w5b.contrast_alpha > 0.f && w5b.draft_logits != nullptr)
+           ? (size_t)post_rows * kCand * sizeof(float) : 0));
+  comm::post_grid(ch, s_seq, post_bytes);
+  comm::wait_all(ch, s_seq);
+  if (t == 0) {
+    const uint4 hv = comm::ld_cv16(comm::src(ch, s_seq, 0));
+    const uint4 hv2 = comm::ld_cv16(comm::src(ch, s_seq, 0) + 16);
+    s_ctl = (uint64_t)hv.x | ((uint64_t)hv.y << 32);
+    s_ctl_hi = (uint64_t)hv.z | ((uint64_t)hv.w << 32);
+    s_ctl2 = (uint64_t)hv2.x | ((uint64_t)hv2.y << 32);
+    s_ctl3 = (uint64_t)hv2.z | ((uint64_t)hv2.w << 32);
+  }
+  if constexpr (!kWide) {
+    const int b = blockIdx.x;
+    if (b < R) {
+      const StepSamp sp0 = in->samp[min(max(in->sess[b], 0), kMaxSess - 1)];
+      const bool greedy0 = !(sp0.temperature > 0.f);
+      const int top_k0 = sp0.top_k > 0 ? (sp0.top_k & (kSampExact - 1)) : 0;
+      const bool w5b_c0 = W5B_OPT && (w5b.contrast_alpha > 0.f && w5b.draft_logits != nullptr);
+      const bool has_mask0 = mask_pool && samp_mask_slot(sp0.n_top) >= 0 && samp_mask_slot(sp0.n_top) < mask_slots;
+      const bool w5b_c0_eff = w5b_c0 && !has_mask0;
+      const bool w5b_opt0_eff = w5b_c0_eff || (W5B_OPT && !greedy0 && (w5b.edt_on || w5b.min_p > 0.f));
+      const bool cand0 =
+          (!greedy0 && (top_k0 > 0 || sp0.top_p < 1.f)) || samp_n_top(sp0.n_top) > 0 || w5b_opt0_eff;
+      const int nch = cand0 ? kChunks : kHdrChunks;
+      for (int k = t; k < kRanks * nch; k += kThreads) {
+        const int r = k / nch, c = k % nch;
+        reinterpret_cast<uint4*>(&all[r])[c] =
+            comm::ld_cv16(comm::src(ch, s_seq, r) + kHdr + (size_t)b * sizeof(RowCand) + 16 * c);
+      }
+      if constexpr (W5B_OPT) {
+        if (w5b_c0_eff) {
+          constexpr int kDCh = kCand / 4;
+          const size_t ctail = kHdr + (size_t)RB * sizeof(RowCand);
+          for (int k = t; k < kRanks * kDCh; k += kThreads) {
+            const int r = k / kDCh, c = k % kDCh;
+            reinterpret_cast<uint4*>(all_dv[r])[c] =
+                comm::ld_cv16(comm::src(ch, s_seq, r) + ctail + (size_t)b * kCand * sizeof(float) + 16 * c);
+          }
+        }
+      }
+    }
+    comm::finish_grid(ch, s_seq);  // starts with a barrier: the copies above are done
+  }
+
+  for (int b = blockIdx.x; b < (kWide ? min(max(in->rows, 1), kMaxRows) : RB); b += gridDim.x) {
+  ROW_PARAMS
+  if constexpr (kWide) {
+    const int nch = cand ? kChunks : kHdrChunks;
+    for (int k = t; k < kRanks * nch; k += kThreads) {
+      const int r = k / nch, c = k % nch;
+      reinterpret_cast<uint4*>(&all[r])[c] =
+          comm::ld_cv16(comm::src(ch, s_seq, r) + kHdr + (size_t)b * sizeof(RowCand) + 16 * c);
+    }
+    if constexpr (W5B_OPT) {
+      if (w5b_contrast) {
+        constexpr int kDCh = kCand / 4;
+        const size_t ctail = kHdr + (size_t)min(max(in->rows, 1), kMaxRows) * sizeof(RowCand);
+        for (int k = t; k < kRanks * kDCh; k += kThreads) {
+          const int r = k / kDCh, c = k % kDCh;
+          reinterpret_cast<uint4*>(all_dv[r])[c] =
+              comm::ld_cv16(comm::src(ch, s_seq, r) + ctail + (size_t)b * kCand * sizeof(float) + 16 * c);
+        }
+      }
+    }
+    __syncthreads();
+  }
+  const RowCand* all_ = all;
+  if (b < R) {
+    // the union of the candidates, sorted (thread k: candidate k)
+    int nu = 0;
+    float tx = -INFINITY;
+    if (cand) {
+      static_assert(kRanks == 4, "kRanks");
+      const int o1 = all_[0].n;
+      const int o2 = o1 + all_[1].n;
+      const int o3 = o2 + all_[2].n;
+      nu = o3 + all_[3].n;
+      tx = fmaxf(fmaxf(all_[0].t, all_[1].t), fmaxf(all_[2].t, all_[3].t));
+      if (t < nu) {
+        const int r = (t >= o1) + (t >= o2) + (t >= o3);
+        const int o_r = r == 0 ? 0 : (r == 1 ? o1 : (r == 2 ? o2 : o3));
+        const float v = all_[r].v[t - o_r];
+        const int id = all_[r].id[t - o_r];
+        int rk = 0;
+        for (int q = 0; q < kRanks; ++q)
+          for (int j = 0; j < all_[q].n; ++j) rk += better(all_[q].v[j], all_[q].id[j], v, id);
+        uv[rk] = v;
+        ui[rk] = id;
+        if constexpr (W5B_OPT) { if (w5b_contrast) udv[rk] = all_dv[r][t - o_r]; }
+      }
+      __syncthreads();
+    }
+    if (t == 0) {
+      float M = -INFINITY, Z = 0.f, Gv = -INFINITY, Gl = 0.f, Dl = -INFINITY;
+      int Mi = INT_MAX, Gi = INT_MAX;
+      for (int r = 0; r < kRanks; ++r) {
+        Dl = fmaxf(Dl, all_[r].dl);
+        if (!(all_[r].z > 0.f)) continue;  // shard with no finite logits (or zeroed loopback peer)
+        if (better(all_[r].m, all_[r].mi, M, Mi)) M = all_[r].m, Mi = all_[r].mi;
+        if (better(all_[r].gv, all_[r].gi, Gv, Gi)) Gv = all_[r].gv, Gi = all_[r].gi, Gl = all_[r].gl;
+      }
+      for (int r = 0; r < kRanks; ++r)
+        if (all_[r].z > 0.f) Z += all_[r].z * expf((all_[r].m - M) * invT);
+      const float logZ = (Z > 0.f && M > -INFINITY) ? (M * invT + logf(Z)) : -INFINITY;
+      int tok = Mi;
+      float val = M, lp = (logZ > -INFINITY && M > -INFINITY) ? (M * invT - logZ) : -INFINITY;
+      uint32_t fl = 0;
+      bool w5b_handled = false;
+      if (!(M > -INFINITY)) {
+        // Cold safety fallback: all allowed logits were -INFINITY/NaN (all-zero masks already fell back in producer).
+        w5b_handled = true;
+        int fb_tok = has_mask ? first_allowed_token(mask_pool + (size_t)mask_slot * kVocabMaskWords) : 0;
+        tok = fb_tok >= 0 ? fb_tok : 0;
+        val = -INFINITY;
+        lp = -INFINITY;
+      }
+      if constexpr (W5B_OPT) {
+        if (w5b_opt && nu > 0) {
+          w5b_handled = true;
+        // Wave 5B opt-in sampling upgrades (STRICTLY OFF by default):
+        //   - Target-vs-DSpark plausibility-masked Contrastive Guidance (DSGB10_CONTRAST_ALPHA > 0)
+        //   - Entropy-Dynamic Temperature (DSGB10_EDT=1)
+        //   - min_p truncation (DSGB10_MIN_P > 0)
+        int exact = 0;
+        while (exact < nu && uv[exact] > tx) ++exact;
+        int n_cand = nu;
+        if (w5b_contrast) {
+          float Md = -INFINITY, Zd = 0.f, Z1 = 0.f;
+          for (int r = 0; r < kRanks; ++r) {
+            const float dmr = __int_as_float(all_[r].pad_[0]);
+            if (dmr > Md) Md = dmr;
+          }
+          for (int r = 0; r < kRanks; ++r) {
+            const float dmr = __int_as_float(all_[r].pad_[0]);
+            const float dzr = __int_as_float(all_[r].pad_[1]);
+            const float z1r = __int_as_float(all_[r].pad_[2]);
+            if (dzr > 0.f) Zd += dzr * expf(dmr - Md);
+            if (z1r > 0.f) Z1 += z1r * expf(all_[r].m - M);
+          }
+          const float logZd = Md + logf(fmaxf(Zd, 1e-30f));
+          const float logZt1 = M + logf(fmaxf(Z1, 1e-30f));
+          n_cand = dsk::w5b_contrastive_filter_sort(uv, ui, udv, nu, logZt1, logZd, w5b.contrast_alpha,
+                                                    w5b.contrast_beta);
+        }
+        if (greedy) {
+          tok = ui[0];
+          val = uv[0];
+          lp = w5b_contrast ? uv[0] : (uv[0] * invT - logZ);
+        } else {
+          float eff_invT = invT;
+          if (w5b.edt_on) {
+            const float H = dsk::w5b_topk_entropy(uv, n_cand);
+            const float Teff = dsk::w5b_edt_temp(H, T, w5b.edt_tmin, w5b.edt_hlo, w5b.edt_hhi);
+            eff_invT = 1.0f / fmaxf(Teff, 1e-5f);
+          }
+          int K = n_cand;
+          if (top_k > 0 && top_k < K) K = top_k;
+          if (w5b.min_p > 0.f) K = dsk::w5b_min_p_keep(uv, K, eff_invT, w5b.min_p);
+          float zz = 0.f;
+          for (int i = 0; i < K; ++i) zz += expf((uv[i] - uv[0]) * eff_invT);
+          const float lz = uv[0] * eff_invT + logf(fmaxf(zz, 1e-30f));
+          int keep = K;
+          if (sp.top_p < 1.f) {
+            float cum = 0.f;
+            for (int i = 0; i < K; ++i) {
+              cum += expf(uv[i] * eff_invT - lz);
+              if (cum >= sp.top_p) {
+                keep = i + 1;
+                break;
+              }
+            }
+          }
+          if (!w5b_contrast && keep > exact) fl |= kSampApprox;
+          int pick = keep - 1;
+          if (gum) {
+            const uint64_t base = mix64(sp.seed) ^ ((uint64_t)(uint32_t)pos * 0x9E3779B97F4A7C15ull);
+            float bg = -INFINITY;
+            int bid = INT_MAX;
+            for (int i = 0; i < keep; ++i) {
+              const float g = uv[i] * eff_invT + gumbel_noise(mix64(base + (uint64_t)ui[i] * 0xD1B54A32D192ED03ull));
+              if (better(g, ui[i], bg, bid)) bg = g, bid = ui[i], pick = i;
+            }
+          } else {
+            float tot = 0.f;
+            for (int i = 0; i < keep; ++i) tot += expf(uv[i] * eff_invT - lz);
+            const float target = unit(mix64(mix64(sp.seed ^ 0x5851F42D4C957F2Dull) + (uint64_t)(uint32_t)pos)) * tot;
+            float acc = 0.f;
+            for (int i = 0; i < keep; ++i) {
+              acc += expf(uv[i] * eff_invT - lz);
+              if (acc > target) {
+                pick = i;
+                break;
+              }
+            }
+          }
+          tok = ui[pick];
+          val = uv[pick];
+          lp = uv[pick] * eff_invT - lz;
+        }
+        nu = n_cand;
+        }
+      }
+      if (w5b_handled) {
+      } else if (!greedy && (!trunc || nu == 0)) {  // Gumbel-max over the whole vocabulary
+        if (Gi != INT_MAX) tok = Gi, val = Gv, lp = Gl * invT - logZ;
+        else tok = Mi != INT_MAX ? Mi : 0, val = M, lp = (logZ > -INFINITY) ? (M * invT - logZ) : -INFINITY;
+        if (trunc) fl |= kSampApprox;
+      } else if (trunc) {  // temperature -> top-k -> top-p over the union, one uniform from (seed, position)
+        int exact = 0;
+        while (exact < nu && uv[exact] > tx) ++exact;
+        int K = nu;
+        if (top_k > 0 && top_k < K) K = top_k;
+        float lz = logZ;
+        if (top_k > 0) {  // renormalised over the top k
+          float zz = 0.f;
+          for (int i = 0; i < K; ++i) zz += expf((uv[i] - uv[0]) * invT);
+          lz = uv[0] * invT + logf(zz);
+        }
+        int keep = K;
+        float cum = 0.f;
+        for (int i = 0; i < K; ++i) {
+          cum += expf(uv[i] * invT - lz);
+          if (cum >= sp.top_p) {
+            keep = i + 1;
+            break;
+          }
+        }
+        if (keep > exact) fl |= kSampApprox;
+        int pick = keep - 1;
+        if (gum) {
+          // couple: the Gumbel-max winner among the kept tokens uv[0 .. keep): token i wins with probability
+          // exp(uv[i] / T) / sum over the kept, which is what the walk below draws. The noise is the untruncated
+          // sampler's g(seed, position, id), so a draft row and the row that verifies it see the same noise.
+          const uint64_t base = mix64(sp.seed) ^ ((uint64_t)(uint32_t)pos * 0x9E3779B97F4A7C15ull);
+          float bg = -INFINITY;
+          int bid = INT_MAX;
+          for (int i = 0; i < keep; ++i) {
+            const float g = uv[i] * invT + gumbel_noise(mix64(base + (uint64_t)ui[i] * 0xD1B54A32D192ED03ull));
+            if (better(g, ui[i], bg, bid)) bg = g, bid = ui[i], pick = i;
+          }
+        } else {
+          float tot = 0.f;
+          for (int i = 0; i < keep; ++i) tot += expf(uv[i] * invT - lz);
+          const float target = unit(mix64(mix64(sp.seed ^ 0x5851F42D4C957F2Dull) + (uint64_t)(uint32_t)pos)) * tot;
+          float acc = 0.f;
+          for (int i = 0; i < keep; ++i) {
+            acc += expf(uv[i] * invT - lz);
+            if (acc > target) {
+              pick = i;
+              break;
+            }
+          }
+        }
+        tok = ui[pick], val = uv[pick], lp = uv[pick] * invT - logZ;
+      }
+      // c1fast + Wave 7A-2 (DSGB10_RELAX / DSGB10_RELAX_BATCH, lossy): row b + 1's draft becomes row b's
+      // token when within the relax floor and passing the per-slot NOREP trigram + bigram-32 guard
+      const bool is_batch = in->sbatch != 0;
+      const float eff_relax = is_batch ? relax_b : relax;
+      const float eff_lpmin = is_batch ? lpmin_b : lpmin;
+      const bool relax_row = !force_exact && !has_mask && eff_relax > 0.f && (greedy || (relax_maxt > 0.f && T <= relax_maxt));
+      const bool has_next_draft = b + 1 < R && (!is_batch || in->sess[b + 1] == in->sess[b]);
+      if (relax_row && has_next_draft && (!greedy || tok == Mi)) {
+        const float D = Dl;
+        const bool pass_floor = (greedy || !(relax_tgap > 0.f)) ? (D * invT - logZ >= eff_lpmin) : (M - D <= relax_tgap);
+        if (D > -INFINITY && M - D <= eff_relax && pass_floor) {
+          const int d = in->tokens[b + 1];
+          // Never relax-accept or override control/special tokens (BOS/EOS, <think>, </think>, ｜DSML｜, etc.),
+          // and never relax once a session enters a DSML tool-call block (128825 = ｜DSML｜).
+          const bool special_tok = (d <= 1 || d >= 128799 || tok <= 1 || tok >= 128799);
+          bool in_dsml = false;
+          bool in_think = false;
+          if (!special_tok && d != tok && dsml_state && (dsml_guard || think_guard)) {
+            const int my_sess = in->sess[b];
+            int r0 = is_batch ? b : 0;
+            if (is_batch) {
+              while (r0 > 0 && in->sess[r0 - 1] == my_sess) --r0;
+            }
+            const int u0 = min(max(in->slot[r0], 0), kMaxUnits - 1);
+            if (dsml_guard) {
+              const int dp = dsml_state[u0];
+              if (dp >= 0 && dp == in->pos[r0] && dsml_state[kMaxUnits + u0] == in->tokens[r0]) {
+                in_dsml = true;
+              } else {
+                for (int j = r0; j <= b; ++j) {
+                  if (in->tokens[j] == 128825) { in_dsml = true; break; }
+                }
+              }
+            }
+            if (!in_dsml && think_guard) {
+              const int tp = dsml_state[2 * kMaxUnits + u0];
+              bool th = (tp >= 0 && tp == in->pos[r0] && dsml_state[3 * kMaxUnits + u0] == in->tokens[r0]);
+              for (int j = r0; j <= b; ++j) {
+                const int tj = in->tokens[j];
+                if (tj == 128821) th = true;
+                else if (tj == 128822 || tj == 1) th = false;
+              }
+              in_think = th;
+            }
+          }
+          const bool think_ok = !in_think || (think_gap > 0.f && (M - D <= think_gap) && (D * invT - logZ >= think_lpmin));
+          if (d != tok && !special_tok && !in_dsml && think_ok) {
+            bool rep = false;
+            if (norep > 0) {
+              const int u = min(max(in->slot[b], 0), kMaxUnits - 1);
+              const int my_sess = in->sess[b];
+              const int prev = in->tokens[b];
+              const int p_cur = in->pos[b];
+              int r0 = 0;
+              if (is_batch) {
+                r0 = b;
+                while (r0 > 0 && in->sess[r0 - 1] == my_sess) --r0;
+              }
+              const int p_sess0 = in->pos[r0];
+              const int rep_end = g_rep_init[u] ? g_rep_end[u] : -1;
+              const int rep_start = g_rep_start[u];
+              const bool hist_ok = p_sess0 == rep_end && g_rep_tok[u][p_sess0 & (kRepRing - 1)] == in->tokens[r0];
+              int prev2 = -1;
+              if (b > r0) {
+                prev2 = in->tokens[b - 1];
+              } else if (hist_ok && p_cur - 1 >= rep_start) {
+                const int i1 = (p_cur - 1) & (kRepRing - 1);
+                if (g_rep_pos[u][i1] == p_cur - 1) prev2 = g_rep_tok[u][i1];
+              }
+              if (d == prev && prev == prev2) rep = true;
+              if (!rep && hist_ok) {
+                const int win = min(norep, kRepRing - 2);
+                const int lo = max(rep_start + 2, p_cur - win);
+                const int lo_bi = max(rep_start + 1, p_cur - 32);
+                for (int p = lo; p <= rep_end; ++p) {
+                  const int i0 = p & (kRepRing - 1);
+                  if (g_rep_pos[u][i0] == p && g_rep_tok[u][i0] == d) {
+                    const int i1 = (p - 1) & (kRepRing - 1);
+                    if (g_rep_pos[u][i1] == p - 1 && g_rep_tok[u][i1] == prev) {
+                      if (p >= lo_bi) { rep = true; break; }
+                      const int i2 = (p - 2) & (kRepRing - 1);
+                      if (prev2 >= 0 && g_rep_pos[u][i2] == p - 2 && g_rep_tok[u][i2] == prev2) { rep = true; break; }
+                    }
+                  }
+                }
+              }
+              if (!rep) {
+                for (int j = r0; j < b; ++j) {
+                  if (in->tokens[j] == prev && in->tokens[j + 1] == d) { rep = true; break; }
+                }
+              }
+            }
+            if (!rep) tok = d, val = D, lp = D * invT - logZ;
+          }
+        }
+      }
+      SampleOut& o = outs[in->step % kOutSlots];
+      o.row[b] = SampleRow{tok, lp, val, fl};
+      fb[b] = tok;
+      if (w5b_oea) {
+        g_samp_pmax[b] = (Z > 0.f) ? fminf(fmaxf(1.0f / Z, 0.f), 1.f) : 0.f;
+      }
+      for (int i = 0; i < n_top; ++i) {
+        o.top_id[b][i] = i < nu ? ui[i] : -1;
+        o.top_lp[b][i] = i < nu ? (w5b_contrast ? uv[i] : (uv[i] * invT - logZ)) : -INFINITY;
+      }
+    }
+  }
+  if constexpr (kWide) __syncthreads();
+  }
+#undef ROW_PARAMS
+  if constexpr (kWide) comm::finish_grid(ch, s_seq);  // all blocks finished reading comm::src(ch, s_seq, *)
+  // the last block to finish publishes the step
+  __threadfence_system();
+  __syncthreads();
+  if (t == 0 && atomicAdd(counter, 1u) == gridDim.x - 1) {
+    *counter = 0;
+    __threadfence_system();
+    SampleOut& o = outs[in->step % kOutSlots];
+    o.ctl = s_ctl;
+    o.ctl_hi = s_ctl_hi;
+    o.ctl2 = s_ctl2;
+    o.ctl3 = s_ctl3;
+    int nt = 0;  // the most of any session's
+    for (int i = 0; i < min(in->nsess, kMaxSess); ++i) nt = max(nt, samp_n_top(in->samp[i].n_top));
+    o.n_top = nt;
+    const int spec = ss ? in->spec : kSpecOff;
+    if (spec == kSpecOff) {
+      if (dsml_state) {
+        const volatile int32_t* vfb0 = fb;
+        for (int r = 0; r < R; ++r) {
+          const int u = min(max(in->slot[r], 0), kMaxUnits - 1);
+          const int p0 = in->pos[r];
+          const int t_out = vfb0[r];
+          const bool was = (dsml_state[u] >= 0 && dsml_state[u] == p0 && dsml_state[kMaxUnits + u] == in->tokens[r]);
+          const bool saw = (in->tokens[r] == 128825 || t_out == 128825);
+          if ((was || saw) && t_out != 1) {
+            dsml_state[u] = p0 + 1;
+            dsml_state[kMaxUnits + u] = t_out;
+          } else if (was || t_out == 1) {
+            dsml_state[u] = -1;
+          }
+          bool th = (dsml_state[2 * kMaxUnits + u] >= 0 && dsml_state[2 * kMaxUnits + u] == p0 &&
+                     dsml_state[3 * kMaxUnits + u] == in->tokens[r]);
+          if (in->tokens[r] == 128821) th = true;
+          else if (in->tokens[r] == 128822 || in->tokens[r] == 1) th = false;
+          if (t_out == 128821) th = true;
+          else if (t_out == 128822 || t_out == 1) th = false;
+          if (th) {
+            dsml_state[2 * kMaxUnits + u] = p0 + 1;
+            dsml_state[3 * kMaxUnits + u] = t_out;
+          } else {
+            dsml_state[2 * kMaxUnits + u] = -1;
+          }
+        }
+      }
+      if (w5b_oea && w5b_max_units > 0) {
+        const volatile int32_t* vfb0 = fb;
+        const volatile float* vp0 = g_samp_pmax;
+        for (int r = 0; r < R; ++r) {
+          const int u = min(max(in->slot[r], 0), w5b_max_units - 1);
+          const int p0 = in->pos[r];
+          const int t_out = vfb0[r];
+          w5b_oea[u].conf_pos = (t_out != 1) ? (p0 + 1) : -1;
+          w5b_oea[u].conf_tok = t_out;
+          w5b_oea[u].conf_prob = vp0[r];
+          int32_t sf = (w5b_oea[u].struct_pos >= 0 && w5b_oea[u].struct_pos == p0 &&
+                        w5b_oea[u].struct_tok == in->tokens[r])
+                           ? w5b_oea[u].struct_flags
+                           : 0;
+          (void)dsk::w5b_step_struct_flags(sf, in->tokens[r]);
+          if (t_out == 1) sf = 0;
+          w5b_oea[u].struct_pos = (t_out != 1) ? (p0 + 1) : -1;
+          w5b_oea[u].struct_tok = t_out;
+          w5b_oea[u].struct_flags = sf;
+        }
+      }
+      o.rows = R;
+      __threadfence_system();
+      st_release_sys_u32(&o.seq, in->step + 1);
+      return;
+    }
+    const volatile int32_t* vfb = fb;
+    if (in->sbatch) {
+      // A batch spec step (docs/batching.md, B3): the verdict per entry over its own rows, each by exactly the
+      // one-session rule below (spec_batch.h; no row reads another entry's). Entry k's rows are consecutive,
+      // sess[r] = k; the step is published after the entries' draft passes (spec.cu, k_spec_publish_batch).
+      SpecVerdict* v = g_samp_verdicts;
+      spec_batch_verdicts(*in, vfb, spec == kSpecVerify, v);
+      for (int k = 0; k < kMaxSess; ++k) {
+        o.sess_row0[k] = v[k].row0, o.sess_step_rows[k] = v[k].step_rows, o.sess_rows[k] = v[k].rows;
+        o.sess_pos0[k] = v[k].pos0;
+        o.next_srows[k] = 0, o.next_spos0[k] = 0;
+        if (!v[k].step_rows) continue;
+        ss[k].count = v[k].rows;
+        ss[k].pos0 = v[k].pos0;
+        ss[k].bonus = in->force >= 0 ? in->force : v[k].bonus;
+        if (norep > 0) {
+          const int u = min(max(in->sess_slot[k], 0), kMaxUnits - 1);
+          const int p0 = v[k].pos0;
+          const int r0 = v[k].row0;
+          const int nk = v[k].rows - 1;
+          if (!g_rep_init[u] || p0 != g_rep_end[u] || g_rep_tok[u][p0 & (kRepRing - 1)] != in->tokens[r0]) {
+            g_rep_start[u] = p0;
+            g_rep_tok[u][p0 & (kRepRing - 1)] = in->tokens[r0];
+            g_rep_pos[u][p0 & (kRepRing - 1)] = p0;
+            g_rep_init[u] = 1;
+          }
+          for (int j = 0; j <= nk; ++j) {
+            const int pj = p0 + 1 + j;
+            g_rep_tok[u][pj & (kRepRing - 1)] = vfb[r0 + j];
+            g_rep_pos[u][pj & (kRepRing - 1)] = pj;
+          }
+          g_rep_end[u] = p0 + nk + 1;
+        }
+        if (dsml_state) {
+          const int u = min(max(in->sess_slot[k], 0), kMaxUnits - 1);
+          const int p0 = v[k].pos0;
+          const int r0 = v[k].row0;
+          const int nk = v[k].rows - 1;
+          const bool was = (dsml_state[u] >= 0 && dsml_state[u] == p0 && dsml_state[kMaxUnits + u] == in->tokens[r0]);
+          bool saw_dsml = false, saw_eos = false;
+          for (int j = 0; j <= nk; ++j) {
+            if (in->tokens[r0 + j] == 128825 || vfb[r0 + j] == 128825) saw_dsml = true;
+            if (vfb[r0 + j] == 1) saw_eos = true;
+          }
+          if ((was || saw_dsml) && !saw_eos) {
+            dsml_state[u] = p0 + nk + 1;
+            dsml_state[kMaxUnits + u] = vfb[r0 + nk];
+          } else if (was || saw_eos) {
+            dsml_state[u] = -1;
+          }
+          bool th = (dsml_state[2 * kMaxUnits + u] >= 0 && dsml_state[2 * kMaxUnits + u] == p0 &&
+                     dsml_state[3 * kMaxUnits + u] == in->tokens[r0]);
+          for (int j = 0; j <= nk; ++j) {
+            const int tin = in->tokens[r0 + j], tout = vfb[r0 + j];
+            if (tin == 128821) th = true;
+            else if (tin == 128822 || tin == 1) th = false;
+            if (tout == 128821) th = true;
+            else if (tout == 128822 || tout == 1) th = false;
+          }
+          if (th) {
+            dsml_state[2 * kMaxUnits + u] = p0 + nk + 1;
+            dsml_state[3 * kMaxUnits + u] = vfb[r0 + nk];
+          } else {
+            dsml_state[2 * kMaxUnits + u] = -1;
+          }
+        }
+        if (w5b_oea && w5b_max_units > 0) {
+          const volatile float* vp = g_samp_pmax;
+          const int u = min(max(in->sess_slot[k], 0), w5b_max_units - 1);
+          const int p0 = v[k].pos0;
+          const int r0 = v[k].row0;
+          const int nk = v[k].rows - 1;
+          bool saw_eos = false;
+          int32_t sf = (w5b_oea[u].struct_pos >= 0 && w5b_oea[u].struct_pos == p0 &&
+                        w5b_oea[u].struct_tok == in->tokens[r0])
+                           ? w5b_oea[u].struct_flags
+                           : 0;
+          for (int j = 0; j <= nk; ++j) {
+            (void)dsk::w5b_step_struct_flags(sf, in->tokens[r0 + j]);
+            if (vfb[r0 + j] == 1) saw_eos = true;
+          }
+          if (saw_eos) sf = 0;
+          w5b_oea[u].conf_pos = !saw_eos ? (p0 + nk + 1) : -1;
+          w5b_oea[u].conf_tok = vfb[r0 + nk];
+          w5b_oea[u].conf_prob = vp[r0 + nk];
+          w5b_oea[u].struct_pos = !saw_eos ? (p0 + nk + 1) : -1;
+          w5b_oea[u].struct_tok = vfb[r0 + nk];
+          w5b_oea[u].struct_flags = sf;
+        }
+      }
+      o.rows = R;
+      o.pos0 = in->pos[0];
+      o.step_rows = R;
+      return;
+    }
+    // A spec step's final rows: a verify step's up to the first draft that is not the sample of the row
+    // before it (row[] then holds exactly the tokens it emits), and the token after them. Published
+    // after the draft pass (spec.cu).
+    int n = R - 1;
+    if (spec == kSpecVerify) {
+      n = 0;
+      while (n < R - 1 && vfb[n] == in->tokens[n + 1]) ++n;
+    }
+    if (norep > 0) {
+      const int u = min(max(in->slot[0], 0), kMaxUnits - 1);
+      const int p0 = in->pos[0];
+      if (!g_rep_init[u] || p0 != g_rep_end[u] || g_rep_tok[u][p0 & (kRepRing - 1)] != in->tokens[0]) {
+        g_rep_start[u] = p0;
+        g_rep_tok[u][p0 & (kRepRing - 1)] = in->tokens[0];
+        g_rep_pos[u][p0 & (kRepRing - 1)] = p0;
+        g_rep_init[u] = 1;
+      }
+      for (int j = 0; j <= n; ++j) {
+        const int pj = p0 + 1 + j;
+        g_rep_tok[u][pj & (kRepRing - 1)] = vfb[j];
+        g_rep_pos[u][pj & (kRepRing - 1)] = pj;
+      }
+      g_rep_end[u] = p0 + n + 1;
+    }
+    if (dsml_state) {
+      const int u = min(max(in->slot[0], 0), kMaxUnits - 1);
+      const int p0 = in->pos[0];
+      const bool was = (dsml_state[u] >= 0 && dsml_state[u] == p0 && dsml_state[kMaxUnits + u] == in->tokens[0]);
+      bool saw_dsml = false, saw_eos = false;
+      for (int j = 0; j <= n; ++j) {
+        if (in->tokens[j] == 128825 || vfb[j] == 128825) saw_dsml = true;
+        if (vfb[j] == 1) saw_eos = true;
+      }
+      if ((was || saw_dsml) && !saw_eos) {
+        dsml_state[u] = p0 + n + 1;
+        dsml_state[kMaxUnits + u] = vfb[n];
+      } else if (was || saw_eos) {
+        dsml_state[u] = -1;
+      }
+      bool th = (dsml_state[2 * kMaxUnits + u] >= 0 && dsml_state[2 * kMaxUnits + u] == p0 &&
+                 dsml_state[3 * kMaxUnits + u] == in->tokens[0]);
+      for (int j = 0; j <= n; ++j) {
+        const int tin = in->tokens[j], tout = vfb[j];
+        if (tin == 128821) th = true;
+        else if (tin == 128822 || tin == 1) th = false;
+        if (tout == 128821) th = true;
+        else if (tout == 128822 || tout == 1) th = false;
+      }
+      if (th) {
+        dsml_state[2 * kMaxUnits + u] = p0 + n + 1;
+        dsml_state[3 * kMaxUnits + u] = vfb[n];
+      } else {
+        dsml_state[2 * kMaxUnits + u] = -1;
+      }
+    }
+    if (w5b_oea && w5b_max_units > 0) {
+      const volatile float* vp = g_samp_pmax;
+      const int u = min(max(in->slot[0], 0), w5b_max_units - 1);
+      const int p0 = in->pos[0];
+      bool saw_eos = false;
+      int32_t sf = (w5b_oea[u].struct_pos >= 0 && w5b_oea[u].struct_pos == p0 &&
+                    w5b_oea[u].struct_tok == in->tokens[0])
+                       ? w5b_oea[u].struct_flags
+                       : 0;
+      for (int j = 0; j <= n; ++j) {
+        (void)dsk::w5b_step_struct_flags(sf, in->tokens[j]);
+        if (vfb[j] == 1) saw_eos = true;
+      }
+      if (saw_eos) sf = 0;
+      w5b_oea[u].conf_pos = !saw_eos ? (p0 + n + 1) : -1;
+      w5b_oea[u].conf_tok = vfb[n];
+      w5b_oea[u].conf_prob = vp[n];
+      w5b_oea[u].struct_pos = !saw_eos ? (p0 + n + 1) : -1;
+      w5b_oea[u].struct_tok = vfb[n];
+      w5b_oea[u].struct_flags = sf;
+    }
+    o.rows = n + 1;
+    o.pos0 = in->pos[0];
+    o.step_rows = R;
+    ss->count = n + 1;
+    ss->pos0 = in->pos[0];
+    ss->bonus = in->force >= 0 ? in->force : vfb[n];
+  }
+}
+
+}  // namespace
+
+__global__ void k_stamp_nohead(const StepIn* in, SampleOut* outs) {
+  if (threadIdx.x != 0 || blockIdx.x != 0) return;
+  SampleOut& o = outs[in->step % kOutSlots];
+  o.rows = in->rows;
+  o.ctl = 0;
+  o.ctl_hi = 0;
+  o.ctl2 = 0;
+  o.ctl3 = 0;
+  o.n_top = 0;
+  __threadfence_system();
+  st_release_sys_u32(&o.seq, in->step + 1);
+}
+
+void stamp_nohead(const StepIn* in, SampleOut* outs, cudaStream_t s) {
+  k_stamp_nohead<<<1, 1, 0, s>>>(in, outs);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+namespace {
+dsk::W5bOeaUnit* g_w5b_samp_oea = nullptr;
+int g_w5b_samp_max_units = 0;
+const float* g_w5b_draft_logits = nullptr;
+const uint32_t* g_token_mask_pool = nullptr;
+int g_token_mask_slots = 0;
+}  // namespace
+
+void set_w5b_sample_oea_state(dsk::W5bOeaUnit* state, int max_units) {
+  g_w5b_samp_oea = state;
+  g_w5b_samp_max_units = max_units;
+}
+
+void set_w5b_draft_logits(const float* draft_logits) { g_w5b_draft_logits = draft_logits; }
+
+void set_token_mask_pool(const uint32_t* pool, int max_slots) {
+  g_token_mask_pool = pool;
+  g_token_mask_slots = (pool && max_slots > 0) ? max_slots : 0;
+}
+
+static void sample_w5b_impl(const comm::DevChannel& ch, const float* logits, int vocab0, const StepIn* in,
+                            const uint64_t* ctl, SampleOut* outs, int32_t* fb, uint32_t* counter, cudaStream_t s,
+                            SpecState* ss, int max_rows, int32_t* dsml_state, dsk::W5bOeaUnit* w5b_oea,
+                            int w5b_max_units, const dsk::W5bSampCfg& cfg, const uint32_t* mask_pool,
+                            int mask_slots) {
+  static const bool dsml_exact = [] {
+    const char* e = getenv("DSGB10_DSML_EXACT");
+    return !e || atoi(e) != 0;
+  }();
+  static const int think_exact_mask = [] {
+    const char* e = getenv("DSGB10_THINK_EXACT");
+    int v = e ? atoi(e) : 1;
+    if (v) fprintf(stderr, "sample: DSGB10_THINK_EXACT=%d (exact/tight sampling inside <think>...</think>)\n", v);
+    return v;
+  }();
+  static const float think_lpmin = [] {
+    const char* e = getenv("DSGB10_THINK_RELAX_P");
+    return (e && atof(e) > 0.) ? (float)log(atof(e)) : 1.f;
+  }();
+  static const float think_gap = [] {
+    const char* e = getenv("DSGB10_THINK_RELAX_GAP");
+    if (e && atof(e) > 0.) return (float)atof(e);
+    return think_lpmin <= 0.f ? 0.5f : 0.f;
+  }();
+  const bool think_guard = (think_exact_mask & 1) != 0;
+  int32_t* dstate = (dsml_exact || think_exact_mask != 0) ? dsml_state : nullptr;
+  // c1fast: DSGB10_RELAX=G (logit gap) and/or DSGB10_RELAX_P=P (the draft's probability floor); either on turns the
+  // relaxed accept on, both must hold when both are set
+  static const float lpmin = [] {
+    const char* e = getenv("DSGB10_RELAX_P");
+    return e && atof(e) > 0. ? (float)log(atof(e)) : -INFINITY;
+  }();
+  static const float relax_maxt = [] {
+    const char* e = getenv("DSGB10_RELAX_MAXT");
+    return e && atof(e) > 0. ? (float)atof(e) : 0.f;
+  }();
+  static const float relax_tgap = [] {
+    const char* e = getenv("DSGB10_RELAX_TGAP");
+    return e && atof(e) > 0. ? (float)atof(e) : 0.f;
+  }();
+  static const int norep = [] {
+    const char* e = getenv("DSGB10_RELAX_NOREP");
+    return e && atoi(e) > 0 ? atoi(e) : 0;
+  }();
+  static const float relax = [] {
+    const char* e = getenv("DSGB10_RELAX");
+    float v = e ? (float)atof(e) : 0.f;
+    if (!(v > 0.f) && lpmin > -INFINITY) v = INFINITY;
+    if (v > 0.f) fprintf(stderr, "sample: DSGB10_RELAX=%g DSGB10_RELAX_P lp>=%g maxT=%g tgap=%g norep=%d: one-session drafts accepted near the max (lossy)\n", v, lpmin, relax_maxt, relax_tgap, norep);
+    return v;
+  }();
+  static const float lpmin_b = [] {
+    const char* e = getenv("DSGB10_RELAX_BATCH_P");
+    return e && atof(e) > 0. ? (float)log(atof(e)) : lpmin;
+  }();
+  static const float relax_b = [] {
+    const char* e = getenv("DSGB10_RELAX_BATCH");
+    if (!e || atoi(e) <= 0) return 0.f;
+    const char* eg = getenv("DSGB10_RELAX_BATCH_GAP");
+    float v = (eg && atof(eg) > 0.) ? (float)atof(eg) : relax;
+    if (!(v > 0.f) && lpmin_b > -INFINITY) v = INFINITY;
+    if (v > 0.f) fprintf(stderr, "sample: DSGB10_RELAX_BATCH=1 gap=%g lp>=%g maxT=%g tgap=%g norep=%d: batch drafts accepted near the max (lossy, per-slot norep)\n", v, lpmin_b, relax_maxt, relax_tgap, norep);
+    return v;
+  }();
+  if (max_rows < 1 || max_rows > kMaxRows)
+    die("sample: max_rows %d (1..%d)", max_rows, kMaxRows);
+  const bool w5b_contrast = (cfg.contrast_alpha > 0.f && cfg.draft_logits != nullptr);
+  const uint32_t max_bytes = (uint32_t)(kHdr + (size_t)max_rows * sizeof(RowCand) +
+                                        (w5b_contrast ? (size_t)max_rows * kCand * sizeof(float) : 0));
+  if (max_bytes > ch.cap) die("sample: %u bytes exceed the channel's %u", max_bytes, ch.cap);
+  const bool w5b_any = cfg.edt_on || cfg.min_p > 0.f || w5b_contrast;
+  const uint32_t* mp = (mask_pool && mask_slots > 0) ? mask_pool : nullptr;
+  const int ms = mp ? mask_slots : 0;
+  if (max_rows == kLowRows)
+    attn::launch(w5b_any ? k_sample<kLowRows, true> : k_sample<kLowRows, false>, dim3(kLowRows), dim3(kThreads), 0, s,
+                 true, ch, logits, vocab0, in, ctl, outs, fb, counter, ss, relax, lpmin, relax_maxt, relax_tgap, norep,
+                 relax_b, lpmin_b, dstate, dsml_exact, think_guard, think_gap, think_lpmin, w5b_oea, w5b_max_units, cfg,
+                 mp, ms);
+  else if (max_rows == kDecodeRows)
+    attn::launch(w5b_any ? k_sample<kDecodeRows, true> : k_sample<kDecodeRows, false>, dim3(kDecodeRows), dim3(kThreads),
+                 0, s, true, ch, logits, vocab0, in, ctl, outs, fb, counter, ss, relax, lpmin, relax_maxt, relax_tgap,
+                 norep, relax_b, lpmin_b, dstate, dsml_exact, think_guard, think_gap, think_lpmin, w5b_oea,
+                 w5b_max_units, cfg, mp, ms);
+  else if (max_rows > kDecodeRows) {
+    static const int wide_sms = [] {
+      int dev = 0, sms = 32;
+      if (cudaGetDevice(&dev) == cudaSuccess) cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+      return sms > 48 ? 48 : (sms < 16 ? 16 : sms);
+    }();
+    const int G = std::min(max_rows, wide_sms);
+    // Bug #14B: k_sample<0> can occupy all 48 SMs (1024 threads/CTA) and calls wait_prev() at entry;
+    // launching with pdl=false prevents 48-SM PDL starvation behind multi-wave head kernels (masked2d/gemm_bf16x_head).
+    attn::launch(w5b_any ? k_sample<0, true> : k_sample<0, false>, dim3(G), dim3(kThreads), 0, s, false, ch, logits,
+                 vocab0, in, ctl, outs, fb, counter, ss, relax, lpmin, relax_maxt, relax_tgap, norep, relax_b, lpmin_b,
+                 dstate, dsml_exact, think_guard, think_gap, think_lpmin, w5b_oea, w5b_max_units, cfg, mp, ms);
+  } else
+    die("sample: max_rows %d (%d, %d or >%d)", max_rows, kLowRows, kDecodeRows, kDecodeRows);
+}
+
+void sample_w5b(const comm::DevChannel& ch, const float* logits, int vocab0, const StepIn* in, const uint64_t* ctl,
+                SampleOut* outs, int32_t* fb, uint32_t* counter, cudaStream_t s, SpecState* ss, int max_rows,
+                int32_t* dsml_state, dsk::W5bOeaUnit* w5b_oea, int w5b_max_units, const dsk::W5bSampCfg& cfg) {
+  sample_w5b_impl(ch, logits, vocab0, in, ctl, outs, fb, counter, s, ss, max_rows, dsml_state, w5b_oea, w5b_max_units,
+                  cfg, g_token_mask_pool, g_token_mask_slots);
+}
+
+void sample_with_mask(const comm::DevChannel& ch, const float* logits, int vocab0, const StepIn* in,
+                      const uint64_t* ctl, SampleOut* outs, int32_t* fb, uint32_t* counter, cudaStream_t s,
+                      SpecState* ss, int max_rows, int32_t* dsml_state, const uint32_t* mask_pool, int mask_slots) {
+  dsk::W5bSampCfg cfg{};
+  cfg.draft_logits = g_w5b_draft_logits;
+  sample_w5b_impl(ch, logits, vocab0, in, ctl, outs, fb, counter, s, ss, max_rows, dsml_state, g_w5b_samp_oea,
+                  g_w5b_samp_max_units, cfg, mask_pool, mask_slots);
+}
+
+void sample(const comm::DevChannel& ch, const float* logits, int vocab0, const StepIn* in, const uint64_t* ctl,
+            SampleOut* outs, int32_t* fb, uint32_t* counter, cudaStream_t s, SpecState* ss, int max_rows,
+            int32_t* dsml_state) {
+  static const dsk::W5bSampCfg env_cfg = [] {
+    dsk::W5bSampCfg c{};
+    if (const char* e = getenv("DSGB10_EDT")) c.edt_on = atoi(e) != 0;
+    if (const char* e = getenv("DSGB10_EDT_TMIN"); e && *e) c.edt_tmin = (float)atof(e);
+    if (const char* e = getenv("DSGB10_EDT_HLO"); e && *e) c.edt_hlo = (float)atof(e);
+    if (const char* e = getenv("DSGB10_EDT_HHI"); e && *e) c.edt_hhi = (float)atof(e);
+    if (const char* e = getenv("DSGB10_MIN_P"); e && *e) c.min_p = fmaxf(0.f, fminf(1.f, (float)atof(e)));
+    if (const char* e = getenv("DSGB10_CONTRAST_ALPHA"); e && *e) c.contrast_alpha = fmaxf(0.f, (float)atof(e));
+    if (const char* e = getenv("DSGB10_CONTRAST_BETA"); e && *e) c.contrast_beta = fmaxf(0.f, fminf(1.f, (float)atof(e)));
+    if (c.edt_on)
+      fprintf(stderr, "sample: DSGB10_EDT=1 (T_min=%g H_lo=%g H_hi=%g)\n", c.edt_tmin, c.edt_hlo, c.edt_hhi);
+    if (c.min_p > 0.f) fprintf(stderr, "sample: DSGB10_MIN_P=%g\n", c.min_p);
+    if (c.contrast_alpha > 0.f)
+      fprintf(stderr, "sample: DSGB10_CONTRAST_ALPHA=%g DSGB10_CONTRAST_BETA=%g\n", c.contrast_alpha, c.contrast_beta);
+    return c;
+  }();
+  dsk::W5bSampCfg cfg = env_cfg;
+  cfg.draft_logits = g_w5b_draft_logits;
+  sample_w5b(ch, logits, vocab0, in, ctl, outs, fb, counter, s, ss, max_rows, dsml_state, g_w5b_samp_oea,
+             g_w5b_samp_max_units, cfg);
+}
+
+}  // namespace model::ops

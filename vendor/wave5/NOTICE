@@ -1,0 +1,25 @@
+Wave 5 trial engine source
+
+Wave 5 material and its derivatives: Copyright (c) 2026 Bonelli Systems.
+Source: https://huggingface.co/bonellisystems/DeepSeek-V4.1-1214-Flash-Pico-4x-DGX-Spark
+Pinned recipe: 63c444fac290b9d1a9d24851e5111897ad1136f0.
+See LICENSE-BONELLI-MITNC for the complete MITNC-1.0 terms, including Section 2.
+The combined trial engine is not offered under unqualified MIT. Keep this
+notice and both license files with source copies and derivative distributions.
+
+Upstream engine: Copyright (c) 2026 Andy Shu (MIT; see LICENSE).
+Pico changes: Patrick Moorhead / Picom (MIT); reconstructed from Pico
+fa535b1ea01298999d9050476c53555af44493bf and the published Bonelli patch chain.
+Bonelli recipe, fork, and optimizations: Michael De Blok / Bonelli Systems.
+Production feature adaptations: ofan; distribution of the combined trial
+source remains subject to MITNC-1.0 Section 2.
+
+frontend/src/encoding.rs derives from DeepSeek V4.1/1017 chat encoding.
+engine/engram/py/make_hashmap_stdlib.py derives from DeepSeek engram code
+and NumPy SeedSequence/PCG64/Generator.integers. DeepSeek: Copyright (c)
+2023 DeepSeek, MIT, preserved in ../../licenses/MODEL-MIT.txt. NumPy:
+Copyright (c) NumPy Developers, BSD-3-Clause; see LICENSE-NUMPY.txt and the retained attribution in
+that source. PCG64: M. E. O'Neill, MIT or Apache-2.0.
+frontend/src/tokenizer/unicode_tables.rs derives from Unicode Character
+Database 16.0.0, Copyright Unicode, Inc., Unicode License v3
+(see LICENSE-UNICODE.txt). Rust crates retain their own licenses.

@@ -1,0 +1,265 @@
+// The many-row path (prefill.cu): buffers for chunks of up to `cap` rows, made on the first prefill.
+#pragma once
+#include <algorithm>
+#include <cstdlib>
+#include "model/impl.h"
+
+namespace model::detail {
+
+constexpr int kIdxTopkMin = 64;
+constexpr int kIdxTopkCap = 4096;
+constexpr int kIdxTopkDefaultMinSeq = 16384;
+
+inline int parse_idx_topk_min_seq(const char* env) {
+  if (!env || !env[0]) return kIdxTopkDefaultMinSeq;
+  return std::max(0, std::atoi(env));
+}
+
+inline int effective_idx_topk(int L, int sched_k, int active_seq_len, int min_seq) {
+  if (L < 2) return 0;
+  if (active_seq_len <= min_seq) return kIdxTopk;
+  return sched_k;
+}
+
+// Parse DSGB10_PF_FP8_LAYERS (e.g. "0,1,2,3,38,39" or "0-3,19,38-39") into a 40-bit layer mask.
+inline uint64_t parse_fp8_layers_mask(const char* env) {
+  uint64_t mask = 0;
+  if (!env || !env[0]) return mask;
+  const char* p = env;
+  while (*p) {
+    while (*p == ' ' || *p == '	' || *p == ',') ++p;
+    if (!*p) break;
+    char* end = nullptr;
+    long a = std::strtol(p, &end, 10);
+    if (end == p) {
+      while (*p && *p != ',') ++p;
+      continue;
+    }
+    p = end;
+    long b = a;
+    if (*p == '-') {
+      ++p;
+      b = std::strtol(p, &end, 10);
+      if (end != p) p = end;
+    }
+    if (a > b) std::swap(a, b);
+    const int lo = (int)std::max<long>(0, a);
+    const int hi = (int)std::min<long>(kLayers - 1, b);
+    for (int L = lo; L <= hi; ++L) mask |= (1ull << L);
+    while (*p && *p != ',') ++p;
+  }
+  return mask;
+}
+
+// Parse DSGB10_PF_IDX_TOPK_SCHED (e.g. "0-11:1536,12-27:3072,28-39:1536" or unset -> default kIdxTopk=512).
+// Rounds positive K to a multiple of 64 clamped to [kIdxTopkMin, kIdxTopkCap], computes per-indexer-slot max
+// so shared indexer slots never mis-stride, and sets max_k >= kIdxTopk for safe buffer allocation.
+inline void parse_idx_topk_sched(const char* env, int layer_k[kLayers], int slot_k[kIdxSlots], int& max_k) {
+  layer_k[0] = 0;
+  layer_k[1] = 0;
+  for (int L = 2; L < kLayers; ++L) layer_k[L] = kIdxTopk;
+  if (env && env[0]) {
+    const char* p = env;
+    while (*p) {
+      while (*p == ' ' || *p == '	' || *p == ',') ++p;
+      if (!*p) break;
+      char* end = nullptr;
+      long a = std::strtol(p, &end, 10);
+      if (end == p) {
+        while (*p && *p != ',') ++p;
+        continue;
+      }
+      p = end;
+      long b = a;
+      if (*p == '-') {
+        ++p;
+        b = std::strtol(p, &end, 10);
+        if (end != p) p = end;
+      }
+      while (*p == ' ' || *p == '	') ++p;
+      if (*p == ':') {
+        ++p;
+        long kv = std::strtol(p, &end, 10);
+        if (end != p) {
+          p = end;
+          int k = 0;
+          if (kv > 0) {
+            long kr = ((kv + 32) / 64) * 64;
+            k = (int)std::clamp<long>(kr, kIdxTopkMin, kIdxTopkCap);
+          }
+          if (a > b) std::swap(a, b);
+          const int lo = (int)std::max<long>(2, a);
+          const int hi = (int)std::min<long>(kLayers - 1, b);
+          for (int L = lo; L <= hi; ++L) layer_k[L] = k;
+        }
+      }
+      while (*p && *p != ',') ++p;
+    }
+  }
+  for (int s = 0; s < kIdxSlots; ++s) slot_k[s] = 0;
+  for (int L = 2; L < kLayers; ++L) {
+    const int s = idx_slot(index_source(L));
+    if (layer_k[L] > slot_k[s]) slot_k[s] = layer_k[L];
+  }
+  max_k = kIdxTopk;
+  for (int L = 2; L < kLayers; ++L) {
+    const int s = idx_slot(index_source(L));
+    layer_k[L] = slot_k[s];
+    if (layer_k[L] > max_k) max_k = layer_k[L];
+  }
+}
+
+// A window snapshot: the ring slots of positions [pos - 128, pos) of every layer (state.cu keeps them).
+constexpr int kSnapRows = 128;
+constexpr size_t kSnapKv = (size_t)kSnapRows * kHead;       // bytes per layer
+constexpr size_t kSnapSc = (size_t)kSnapRows * kHead / 32;
+constexpr size_t kSnapBytes = kLayers * (kSnapKv + kSnapSc);
+inline uint8_t* snap_kv(uint8_t* b, int L) { return b + L * kSnapKv; }
+inline uint8_t* snap_sc(uint8_t* b, int L) { return b + kLayers * kSnapKv + L * kSnapSc; }
+
+// Sequence parallel: of a chunk of M rows, rank r owns rows [r q, r q + n) with q = q_rows(M) (n = q
+// but for the last ranks): their residual stream, mixes, sublayer boundaries and the row-split work.
+// Arrays of every row have 4q rows, rank r's at row r q, so that all-gathers fill them in place; the
+// rows past M are padding.
+inline int q_rows(int M) { return ((M + 3) / 4 + 7) & ~7; }
+
+// CED (docs/ced.md): the decoder replays the last kReplay positions. Its input is layer 20's input as
+// the encoder left it, kept per position (slot = position mod kReplay) in records of kCedRow bytes: the
+// stream x, the normed input y with its act_quant (yq, ys) and layer 20's attention mixes.
+constexpr int kReplay = 128;
+constexpr int kMaxReplay = 512;
+inline bool parse_ced_pyramid(const char* env) { return env && std::atoi(env) != 0; }
+inline int parse_ced_min_skip(const char* env) {
+  if (!env || !env[0]) return 0;
+  return std::max(0, std::atoi(env));
+}
+inline int ced_effective_min_len(bool pyramid, int min_skip) {
+  return std::max(pyramid ? kMaxReplay : kReplay, std::max(0, min_skip));
+}
+inline bool ced_should_enable(bool ced_opt, int n_new, bool pyramid, int min_skip) {
+  return ced_opt && n_new >= ced_effective_min_len(pyramid, min_skip);
+}
+inline int ced_stage_rows(int L, bool pyramid) {
+  if (!pyramid) return kReplay;
+  if (L < 20) return 0;
+  if (L < 24) return 512;
+  if (L < 28) return 448;
+  if (L < 32) return 384;
+  if (L < 36) return 320;
+  return 256;
+}
+inline int ced_final_rows(bool pyramid) { return pyramid ? 256 : kReplay; }
+// The dense index scans' rows per batch (dsk::index_topk_p: a batch's keys are selected while in L2).
+constexpr int kIdxBatch = 128;
+constexpr int kIdxMaxBatch = 256;  // adaptive batch cap when max_scan < kstride (reuses allocated keys/bkeys)
+constexpr size_t kCedX = 0, kCedY = kCedX + (size_t)kHcDim * 2, kCedYq = kCedY + (size_t)kDim * 2,
+                 kCedYs = kCedYq + kDim, kCedPre = kCedYs + kDim / 32, kCedPost = kCedPre + kHc * 4,
+                 kCedComb = kCedPost + kHc * 4, kCedRow = kCedComb + kHc * kHc * 4;
+
+// The MoE's down and combine run in column groups, and each group's reduce-scatter goes out on the
+// comm stream while the next group computes.
+constexpr int kColGroups = 4, kGroupCols = kDim / kColGroups;
+constexpr int kRsBlocks = 8;  // blocks of a column group's reduce-scatter (the rest of the GPU keeps computing)
+constexpr int kCombRsBlocks = 32;  // blocks of 256 threads of the MoE's combine fused into its reduce-scatter
+
+// Weights the sequence-parallel parts need whole: every rank's slices, gathered on the first prefill.
+struct PLayer {
+  uint8_t *wqa = nullptr, *sqa = nullptr, *wkv = nullptr, *skv = nullptr;  // wq_a [1280], wkv [512] (L1), scales
+  uint8_t *ckv = nullptr, *cgate = nullptr;  // compressor wkv / wgate [512] (kv sources), bf16 tiled (L2)
+  uint8_t *ewkv = nullptr, *eskv = nullptr;  // Engram wkv: [rank][6400] (L1), scales [rank][200][192]
+  uint8_t *wob = nullptr, *sob = nullptr;    // wo_b: [rank][5120][2048] (L1, each rank's K slice), scales
+  // DP=4 encoder attention (DSGB10_PF_DP=1, layers 0..19): replicated 64-head weights
+  uint8_t *wqb = nullptr, *sqb = nullptr;         // wq_b [32768][1280] (L1), scales
+  uint8_t *woa = nullptr, *soa = nullptr;         // wo_a [8192][4096] (L1), scales
+  uint8_t *wob_all = nullptr, *sob_all = nullptr; // wo_b [5120][8192] (L1, K-interleaved), scales
+  uint8_t *wqb_4 = nullptr, *sqb_4 = nullptr;     // Wave 5B: L3 MXFP4 prefill dense (L=2..19)
+  uint8_t *woa_4 = nullptr, *soa_4 = nullptr;     // Wave 11D: L3 MXFP4 DP wo_a (PF_DENSE_FP4 bit 2)
+  uint8_t *wob_4 = nullptr, *sob_4 = nullptr;
+  float* sink = nullptr;                          // [64]
+  // DP=4 encoder shared expert (DSGB10_PF_SH=1, layers 0..19): overlapped with FFN all-gather
+  uint8_t *sh_w1 = nullptr, *sh_s1 = nullptr, *sh_w3 = nullptr, *sh_s3 = nullptr;
+  uint8_t *sh_w2 = nullptr, *sh_s2 = nullptr;     // [5120][2304] (L1, K-interleaved), scales
+  // Wave 11D: L3 MXFP4 DP shared expert (PF_DENSE_FP4 bit 8, L=2..19, 488T + saves 0.30 GiB/rank)
+  uint8_t *sh_w1_4 = nullptr, *sh_s1_4 = nullptr, *sh_w3_4 = nullptr, *sh_s3_4 = nullptr;
+  uint8_t *sh_w2_4 = nullptr, *sh_s2_4 = nullptr;
+};
+
+struct Prefill {
+  int cap = 0, Q = 0;        // Q = q_rows(cap)
+  bool dp_attn = false;      // DSGB10_PF_DP=1: row-sharded 64-head attention on encoder layers 0..19
+  bool dp_attn32 = false;    // DSGB10_PF_ATTN32=1|3: 32-head fused DP sparse attention kernel
+  bool woa_fp8 = false;      // DSGB10_PF_WOA_FP8=1: fused MXFP8 attn out + 244-TFLOPS FP8 wo_a
+  bool dp_sh = false;        // DSGB10_PF_SH=1: replicated shared expert overlapped under FFN all-gather
+  int moe_at = 0;            // DSGB10_PF_MOE_AT=G (4,5,8,10,20,40): L2-resident atomic strip combine + RS
+  bool moe_at_bf16 = false;  // DSGB10_PF_MOE_AT_BF16=1: bf16 L2-resident strip (half L2 footprint!)
+  bool moe_bf16rs = false;   // DSGB10_PF_MOE_BF16RS=1: bf16 wire in moe_strip_rs / moe_combine_rs
+  bool moe_fp4 = false;      // DSGB10_PF_MOE_FP4=1: 488-TFLOPS MXFP4xMXFP4 MoE prefill + half-size MXFP4 agF
+  int dense_fp4 = 0;         // DSGB10_PF_DENSE_FP4: 1=wqb, 4=wob (488T MXFP4 prefill dense, L=2..19)
+  bool moe_det = false;      // DSGB10_PF_MOE_DET=1: deterministic FP32 MoE combine + FP32 RS (no atomic/BF16RS/FP4)
+  uint64_t fp8_layers = 0;   // DSGB10_PF_FP8_LAYERS: per-layer exact FP8 dense/MoE/attn + deterministic FP32 RS mask
+  int idx_topk[kLayers]{};        // DSGB10_PF_IDX_TOPK_SCHED: per-layer sparse KV top-k budget (0 for L<2)
+  int idx_slot_topk[kIdxSlots]{}; // per-indexer-slot top-k budget
+  int idx_topk_max = kIdxTopk;    // max top-k budget across all layers/slots (for safe allocation)
+  int idx_topk_min_seq = kIdxTopkDefaultMinSeq;  // DSGB10_PF_IDX_TOPK_MIN_SEQ (default 16384)
+  bool ced_pyramid = false;       // DSGB10_CED_PYRAMID=1 (512->448->384->320->256 taper)
+  int ced_min_skip = 0;           // DSGB10_CED_MIN_SKIP (0 = legacy replay_n)
+  int ced_replay_n() const { return ced_pyramid ? kMaxReplay : kReplay; }
+  inline bool fp8_layer(int L) const { return L >= 0 && L < kLayers && ((fp8_layers >> L) & 1ull); }
+  bool prof = false;         // DSGB10_PF_PROF=1: per-stage ms breakdown on rank 0
+  enum ProfStage {
+    kPrWqa, kPrAgAttn, kPrQproj, kPrKv, kPrIdx, kPrAttn, kPrWoa, kPrWob, kPrAttnBnd,
+    kPrRouter, kPrAgFfn, kPrMoeUp, kPrMoeDownRs, kPrFfnBnd, kPrCount
+  };
+  double prof_ms[kPrCount]{};
+  cudaEvent_t ev_pr[kPrCount + 1]{};
+  int rq = 0, r0 = 0, n = 0;  // the chunk in progress: rows per rank, this rank's first row and count
+  int ag_slices = 1;          // Wave 4A: slice-major bndA->agF slices in flight for current layer (1, 2, or 4)
+  int a_cur = 0;              // vision: the chunk's (or the replay's) first position
+  // this rank's rows (row 0 = the chunk's row r0)
+  bf16 *x, *mid, *y, *yraw, *sub;
+  // the mixes: the attention's own (post, comb) and the FFN's pre (from x), the FFN's own and the next
+  // attention's pre (from mid)
+  float *a_pre, *a_post, *a_comb, *pm, *f_post, *f_comb;
+  float *ysum, *gl, *wpf;
+  bf16 *iq, *e_kv;
+  // every row
+  bf16 *part, *qa, *kvx, *qr, *q, *o;
+  float *ckvf, *cscf, *rwts, *ymoe;
+  uint8_t *yq, *ys, *yq4 = nullptr, *ys4 = nullptr, *qq, *qs, *oq, *os, *gath;
+  uint8_t *oqa, *osa;  // every rank's wo_a output (act_quant) for this rank's rows: [rank][Q][2048], scales
+  uint8_t *lin_kv, *lin_sc;  // one layer's window: up to 127 positions before the chunk, then the chunk
+  int *tok, *pos, *ridx, *counters, *topk_mine, *topk[kIdxSlots], *pool;
+  // Wave 7B-1 / 10C: packed multi-session prefill metadata (< 360 KB total)
+  int *seg_base = nullptr, *seg_len = nullptr, *slot_d = nullptr, *acc_pos_d = nullptr, *acc_slot_d = nullptr;
+  int *pb_last_d = nullptr, *pb_owner_d = nullptr, *pb_pre_d = nullptr, *pb_win_lo_d = nullptr, *pb_meta_h = nullptr;
+  // keys: a batch of the dense scans' rows (kIdxBatch x kstride), or the Reindex scans' rows (Q x the pool)
+  uint16_t *keys, *bkeys, *topkey, *poolkey;
+  uint32_t* idx_gh = nullptr;  // [kIdxMaxBatch][2048] fused prefill indexer histograms (self-zeroed on select)
+  uint8_t* iqf;  // the dense scans' queries (attn::IndexQ): codes, scales, head weights of this rank's rows
+  uint32_t* iqsc;
+  float* iqw;
+  void* moe_ws;
+  uint8_t* ymoe_strip[2]{};   // ping-pong L2-resident strip buffers [M4][kDim/moe_at] (fp32 or bf16)
+  uint8_t *shq_dp = nullptr, *shs_dp = nullptr;  // dp_sh intermediate [Q][2304], scales
+  bf16* sh_sub = nullptr;                        // dp_sh output [Q][5120]
+  cudaStream_t cs = nullptr;  // the reduce-scatters of the column groups (high priority)
+  cudaEvent_t ev_grp[40]{}, ev_rs_done[2]{}, ev_cs;
+  int32_t* tok_h;  // pinned staging of the chunk's tokens
+  // CED: this rank's records of the positions kept (its own rows of them), every rank's (the replay's
+  // all-gather); per slot the position (-1: none) and the rank whose row it was; the end of the last
+  // encoder chunk (a chunk that does not continue it starts a new run of positions)
+  uint8_t *ced_rows, *ced_gath;
+  int ced_pos[kMaxReplay], ced_src[kMaxReplay];
+  int ced_end = -1;
+  // Engram: two sets of lookups, so the next chunk's run while this one computes
+  uint8_t *e_send[2][2], *e_gath, *e_xq, *e_xs, *e_part;
+  uint32_t* e_off[2][2];
+  uint64_t *e_done, *e_wait;  // pinned [set][layer]: the store's completion flags, the seqs to wait for
+  size_t e_seg[2][2] = {};
+  int e_pos0[2] = {-1, -1}, e_n[2] = {0, 0};  // the positions of each set's pending lookups (-1: none)
+  int e_last = 1;  // the set of the chunk enqueued last: the next chunk's lookups go to the other
+  std::vector<uint32_t> ids[2];
+  PLayer pl[kLayers];
+};
+
+}  // namespace model::detail
