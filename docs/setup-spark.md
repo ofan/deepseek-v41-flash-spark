@@ -543,6 +543,18 @@ is on a separate filesystem, also check `df -B1` for that location. Size the dis
 before downloading, including temporary pull space. There is no supported smaller
 spill setting in this recipe. A full-session disk and a full Docker disk both block startup.
 
+To use a larger SSD tier, pass the same `--disk-gib N` (whole GiB) to the
+container entrypoint on all four ranks. It defaults to 160 GiB. The engine
+uses the smallest offer across the ranks: the lower of the configured cap
+and space available on the spill filesystem above its 32 GiB reserve. Use
+an explicit cap below that limit if other services or filesystem metadata
+need headroom. For example, for a 200 GiB tier, verify more than 232 GiB
+available on **each** spill filesystem, then pass `--disk-gib 200` on all
+four entrypoints. Confirm the effective allocation in each rank's startup
+log and check the remaining filesystem space after allocation. Do not
+change the cap on only one rank or infer capacity from the rank with the
+most space.
+
 ## 7. Verify GPU communication — all four, before model launch
 
 On **each node**, save the rank selected by its hostname, then run the same test

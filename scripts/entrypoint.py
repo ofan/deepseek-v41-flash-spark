@@ -11,11 +11,22 @@ import time
 
 DEFAULT_MAX_OUTPUT_TOKENS = 262144
 CONTEXT_TOKENS = 1048576
+DEFAULT_DISK_GIB = 160
+MAX_DISK_GIB = (1 << 33) - 1  # Below the signed 64-bit file offset limit.
 
 def output_budget(value):
     n = int(value)
     if not 1 <= n <= CONTEXT_TOKENS:
         raise argparse.ArgumentTypeError('Output budget must be 1..1048576 tokens')
+    return n
+
+def disk_budget(value):
+    try:
+        n = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError('SSD cap must be a whole number of GiB') from None
+    if not 1 <= n <= MAX_DISK_GIB:
+        raise argparse.ArgumentTypeError(f'SSD cap must be 1..{MAX_DISK_GIB} GiB')
     return n
 
 STEER_VARS = ('WEIGHTLESS_STEER_PATH','WEIGHTLESS_STEER_ALPHA','WEIGHTLESS_STEER_LAYERS')
@@ -40,7 +51,8 @@ def check(path, expected):
     if not expected or actual!=expected:
         raise ValueError('Artifact hash mismatch: '+Path(path).name)
 
-def command_plan(rank, fleet, listen, spill, vision=True, max_output_tokens=DEFAULT_MAX_OUTPUT_TOKENS):
+def command_plan(rank, fleet, listen, spill, vision=True, max_output_tokens=DEFAULT_MAX_OUTPUT_TOKENS,
+                 disk_gib=DEFAULT_DISK_GIB):
     if rank not in range(4):
         raise ValueError('Rank must be 0..3')
     max_output_tokens=output_budget(max_output_tokens)
@@ -51,7 +63,7 @@ def command_plan(rank, fleet, listen, spill, vision=True, max_output_tokens=DEFA
             '--hashmap',model+'/engram_hashmap.bin','--shard1',f'{model}/engram-l1-r{rank}of4.bin',
             '--shard14',f'{model}/engram-l14-r{rank}of4.bin','--max-ctx','1048576',
             '--slots','16','--big-slots','0','--session-gib','3','--session-margin-gib','2',
-            '--disk-gib','160','--disk-dir',spill,'--keep-gib','0',
+            '--disk-gib',str(disk_budget(disk_gib)),'--disk-dir',spill,'--keep-gib','0',
             '--setenv','DSGB10_BUDGET=1','--setenv','DSGB10_DRAFT1=6',
             '--setenv','DSGB10_WIDE=64','--setenv','DSGB10_WIDE_COST=24,2.2,57,1.1']
     commands=[engine]
@@ -111,6 +123,8 @@ def main():
     p.add_argument('--no-vision',action='store_true',help='Disable image side encoder/frontend ingress')
     p.add_argument('--listen',default='0.0.0.0:8888')
     p.add_argument('--spill',default='/var/lib/pico')
+    p.add_argument('--disk-gib',type=disk_budget,default=DEFAULT_DISK_GIB,
+                   help='Per-rank SSD session-tier cap in GiB (default 160); all ranks use the smallest safe offer')
     a=p.parse_args()
     profile=json.loads(Path('/opt/package/profile.json').read_text())
     check('/opt/package/bin/dsgb10_rank',profile['engine_sha256'])
@@ -128,7 +142,8 @@ def main():
     Path(a.spill).mkdir(parents=True,exist_ok=True)
     env=steering_environment(os.environ,a.steering)
     env.update(VISION_SDPA_OPT_IN='0',VISION_PRELOAD='1')
-    return supervise(command_plan(a.rank,a.fleet,a.listen,a.spill,vision=not a.no_vision,max_output_tokens=a.max_output_tokens),env)
+    return supervise(command_plan(a.rank,a.fleet,a.listen,a.spill,vision=not a.no_vision,max_output_tokens=a.max_output_tokens,
+                                  disk_gib=a.disk_gib),env)
 
 if __name__=='__main__':
     raise SystemExit(main())
