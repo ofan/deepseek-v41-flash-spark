@@ -33,6 +33,7 @@
 //   DSGB10_COPY_LOG=1      a line per request on rank 0's stderr
 #pragma once
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
@@ -40,6 +41,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -452,9 +454,44 @@ inline uint64_t copy_hist_hash(const int32_t* t, int n);
 // cross-session private data leakage by construction.
 class CopyRepoSeed {
  public:
+  enum class LoadStatus {
+    Disabled,
+    Unconfigured,
+    Missing,
+    Unreadable,
+    IoError,
+    Short,
+    Oversize,
+    Truncated,
+    Empty,
+    Loaded
+  };
+
+  static const char* load_status_name(LoadStatus s) {
+    switch (s) {
+      case LoadStatus::Disabled: return "disabled";
+      case LoadStatus::Unconfigured: return "unconfigured";
+      case LoadStatus::Missing: return "missing";
+      case LoadStatus::Unreadable: return "unreadable";
+      case LoadStatus::IoError: return "io_error";
+      case LoadStatus::Short: return "short";
+      case LoadStatus::Oversize: return "oversize";
+      case LoadStatus::Truncated: return "truncated";
+      case LoadStatus::Empty: return "empty";
+      case LoadStatus::Loaded: return "loaded";
+    }
+    return "unknown";
+  }
+
   CopyRepoSeed() {
-    if (CopyKnobs::get().repo_seed) {
-      if (const char* path = std::getenv("DSGB10_COPY_REPO_SEED_PATH"); path && *path) (void)load_file(path);
+    if (!CopyKnobs::get().repo_seed) {
+      set_load_state(LoadStatus::Disabled, -1, "none");
+      return;
+    }
+    if (const char* path = std::getenv("DSGB10_COPY_REPO_SEED_PATH"); path && *path) {
+      (void)load_file(path);
+    } else {
+      set_load_state(LoadStatus::Unconfigured, -1, "none");
     }
   }
   static CopyRepoSeed& global() {
@@ -475,19 +512,34 @@ class CopyRepoSeed {
     hash_ = h;
   }
 
-  // Binary format: optional 8-byte magic "DSRS   " + uint32_t count + int32_t[count], or raw int32_t[].
+  // Binary format: optional 8-byte magic "DSRS\0\0\0\1" + uint32_t count + int32_t[count], or raw int32_t[].
   bool load_file(const char* path) {
-    if (!path || !*path) return false;
+    set_load_path(path);
+    if (!path || !*path) {
+      set_load_state(LoadStatus::Unconfigured, -1, "none");
+      return false;
+    }
     FILE* f = std::fopen(path, "rb");
-    if (!f) return false;
+    if (!f) {
+      const int e = errno;
+      set_load_state(e == ENOENT ? LoadStatus::Missing : LoadStatus::Unreadable, -1, "none");
+      return false;
+    }
     if (std::fseek(f, 0, SEEK_END) != 0) {
       std::fclose(f);
+      set_load_state(LoadStatus::IoError, -1, "none");
       return false;
     }
     const long fsz = std::ftell(f);
     std::rewind(f);
+    if (fsz < 0) {
+      std::fclose(f);
+      set_load_state(LoadStatus::IoError, fsz, "none");
+      return false;
+    }
     if (fsz < 4 || fsz > (64l << 20)) {
       std::fclose(f);
+      set_load_state(fsz < 4 ? LoadStatus::Short : LoadStatus::Oversize, fsz, "none");
       return false;
     }
     constexpr char kMagic[8] = {'D', 'S', 'R', 'S', 0, 0, 0, 1};
@@ -498,15 +550,18 @@ class CopyRepoSeed {
         uint32_t cnt = 0;
         if (std::fread(&cnt, sizeof(cnt), 1, f) != 1 || (long)(12 + (size_t)cnt * 4) > fsz) {
           std::fclose(f);
+          set_load_state(LoadStatus::Truncated, fsz, "dsrs");
           return false;
         }
         toks.resize(cnt);
         if (cnt > 0 && std::fread(toks.data(), sizeof(int32_t), cnt, f) != cnt) {
           std::fclose(f);
+          set_load_state(LoadStatus::Truncated, fsz, "dsrs");
           return false;
         }
         std::fclose(f);
         load_tokens(toks.data(), (int)toks.size());
+        set_load_state(cnt == 0 ? LoadStatus::Empty : LoadStatus::Loaded, fsz, "dsrs");
         return true;
       }
       std::rewind(f);
@@ -515,8 +570,12 @@ class CopyRepoSeed {
     toks.resize(cnt);
     const size_t got = std::fread(toks.data(), sizeof(int32_t), cnt, f);
     std::fclose(f);
-    if (got != cnt) return false;
+    if (got != cnt) {
+      set_load_state(LoadStatus::Truncated, fsz, "raw");
+      return false;
+    }
     load_tokens(toks.data(), (int)toks.size());
+    set_load_state(LoadStatus::Loaded, fsz, "raw");
     return true;
   }
 
@@ -547,13 +606,55 @@ class CopyRepoSeed {
     std::lock_guard<std::mutex> lk(mu_);
     return hash_;
   }
+  LoadStatus load_status() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return load_status_;
+  }
+  long load_bytes() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return load_bytes_;
+  }
+  const char* load_format() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return load_format_;
+  }
+  std::string load_path() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return load_path_;
+  }
+  std::string receipt_line(const char* invocation = nullptr) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    const char* inv = invocation && *invocation ? invocation : "unset";
+    char head[512];
+    const int tokens = corpus_ ? (int)corpus_->c.size() : 0;
+    std::snprintf(head, sizeof(head),
+                  "serve: CopyRepoSeed load: status=%s tokens=%d hash=%016llx bytes=%ld format=%s invocation=%s path=",
+                  load_status_name(load_status_), tokens, (unsigned long long)hash_, load_bytes_, load_format_, inv);
+    std::string out(head);
+    out += load_path_.empty() ? "unset" : load_path_;
+    return out;
+  }
 
  private:
+  void set_load_path(const char* path) {
+    std::lock_guard<std::mutex> lk(mu_);
+    load_path_ = path ? path : "";
+  }
+  void set_load_state(LoadStatus status, long bytes, const char* format) {
+    std::lock_guard<std::mutex> lk(mu_);
+    load_status_ = status;
+    load_bytes_ = bytes;
+    load_format_ = format;
+  }
+
   mutable std::mutex mu_;
   std::shared_ptr<const CopyCorpus> corpus_;
   uint64_t hash_ = 0ull;
+  LoadStatus load_status_ = LoadStatus::Unconfigured;
+  long load_bytes_ = -1;
+  const char* load_format_ = "none";
+  std::string load_path_;
 };
-
 // Wave 5 Phase H: Per-slot hot jump-forward forced-span draft queue (fe::kJumpForward = 0x05).
 // High-priority lossless draft hints from the front-end FSM (JSON/DSML constrained decoding):
 //   - Always verified 100% losslessly by the target model.
