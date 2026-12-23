@@ -2963,6 +2963,7 @@ int serve(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o
     const CopyRepoSeed& rs = CopyRepoSeed::global();
     std::printf("serve: DSGB10_COPY_REPO_SEED=1 (immutable shared repo SAM: %d tokens, hash=%016llx, zero cross-session leakage)\n",
                 rs.size(), (unsigned long long)rs.content_hash());
+    std::printf("%s\n", rs.receipt_line(std::getenv("INVOCATION_ID")).c_str());
   }
   if (dspark::EcoSpecCfg::get().on) {
     const auto& ec = dspark::EcoSpecCfg::get();
