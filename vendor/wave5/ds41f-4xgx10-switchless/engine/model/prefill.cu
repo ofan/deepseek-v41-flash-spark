@@ -1113,6 +1113,10 @@ void Model::Impl::ffn_p(int L, int M) {
   dsk::MoePCfg mc;
   mc.phases = (dp_sh || ll) ? (1 | 4) : (1 | 2 | 4);
   mc.fp4_act = moe_fp4;
+  const bool e2 = moe_trial::wide_up(L, fuses, p.moe_fp4, p.dense_fp4, p.moe_bf16rs, p.moe_at_bf16, ag_s);
+#if DSGB10_TRIAL_E2
+  mc.wide_up = e2;
+#endif
   if (rep_moe_opt) {
     mc.tile_rows = 32;
     if (!dp_sh && !ll) mc.side = p.cs;  // overlap shared expert with k_moe_bucket + up wave-tail on idle p.cs
@@ -1179,7 +1183,8 @@ void Model::Impl::ffn_p(int L, int M) {
       return v && std::atoi(v) == 1;
     }();
     if (trace && L < 20)
-      std::fprintf(stderr, "moe-trial rank=%d rows=%d layer=%d path=%s\n", rank, M, L, e1 ? "E1" : q1 ? "Q1" : "base");
+      std::fprintf(stderr, "moe-trial rank=%d rows=%d layer=%d path=%s\n", rank, M, L,
+                   e1 ? "E1" : e2 ? "E2" : q1 ? "Q1" : "base");
   }
   if (pr) prof_rec(p, Prefill::kPrFfnBnd, st);
   if (n > 0) {

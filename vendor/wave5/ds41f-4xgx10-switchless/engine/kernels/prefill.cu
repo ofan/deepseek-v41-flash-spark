@@ -1434,15 +1434,18 @@ __global__ void k_moe_sortpos(const int* __restrict__ idx, const int* __restrict
 // CS: w1's and w3's scales from their 1-bit code (a.w.c1, c3): a step's word is its code word or, flagged
 // raw, the raw one (the decode's k_moe_up), into the same MMAs in the same order. The tiles' flags are read
 // first, in by the time the weights' loads go out (they wait for the tile's token ids).
-template <int KU, bool H, bool CS = false, int TR = kTileRows>
-__global__ void __launch_bounds__(128) k_moe_up_p(MoePArgs a) {
+template <int KU, bool H, bool CS = false, int TR = kTileRows, int Groups = 1>
+__global__ void __launch_bounds__(128 * Groups) k_moe_up_p(MoePArgs a) {
+  // E2: three independent four-warp column groups share one gather. Halve KC so
+  // double-buffered activations and the wider bf16 epilogue fit static SMEM.
+  static_assert((Groups == 1 && KU == 4) || (Groups == 3 && KU == 2 && TR == 64));
   constexpr int KC = 64 * KU, NCH = kDimP / KC, MT = TR / 16;
   static_assert(NCH % 2 == 0, "chunks come in pairs");
   static_assert(32 % KU == 0, "a chunk's flags in one word");
   static_assert(TR % 16 == 0 && TR <= kTileRows && (TR * (KC / 16)) % 128 == 0, "TR tile geometry");
   __shared__ __align__(16) uint8_t sA[2][TR * KC];
   __shared__ __align__(16) uint8_t sS[2][TR * (KC / 32)];
-  __shared__ __align__(16) __nv_bfloat16 sH[TR][64 + 8];
+  __shared__ __align__(16) __nv_bfloat16 sH[TR][Groups * 64 + 8];
   __shared__ int stok[TR];
   __shared__ float srw[TR];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
@@ -1451,11 +1454,12 @@ __global__ void __launch_bounds__(128) k_moe_up_p(MoePArgs a) {
   const int4 te = a.tiles[blockIdx.y];  // (read beside the count: entries past it are stale, never used)
   if ((int)blockIdx.y >= *a.ntiles) return;
   const int e = te.x, base = te.y, rows = te.z;
-  const int q = blockIdx.x, nq = q * 4 + warp;  // this warp's n16 group of w1 / w3
+  const int group = warp / 4;
+  const int q = blockIdx.x * Groups + group, nq = q * 4 + warp % 4;
   const int mt = (rows + 15) / 16;              // m16 tiles with rows
   // CS: the tiles' code blocks (cbo: their word offset) and raw flags: sfl[warp][3 mat + j], steps 32j .. 32j + 31
   // of w1 (mat 0) or w3, read beside the token ids (in shared memory: in registers they spill)
-  __shared__ uint32_t sfl[CS ? 4 : 1][8];
+  __shared__ uint32_t sfl[CS ? Groups * 4 : 1][8];
   const uint32_t cbo = CS ? ((uint32_t)e * kT13P + nq) * kB13P : 0u;
   uint32_t fword = 0;
   if (CS && lane < 6) fword = __ldg((lane < 3 ? a.w.c1.code : a.w.c3.code) + cbo + kP1P + lane % 3);
@@ -1473,22 +1477,24 @@ __global__ void __launch_bounds__(128) k_moe_up_p(MoePArgs a) {
   auto load_a = [&](int buf, int c) {
 #pragma unroll
     for (int j = 0; j < TR * (KC / 16) / 128; ++j) {
-      if (j >= a_iters) break;
+      if (tid >= 128 || j >= a_iters) break;  // only group 0 gathers; all groups commit/wait
       const int i = tid + 128 * j, r = i / (KC / 16), c16 = i % (KC / 16);
       cp_async16<H>(sA0 + buf * TR * KC + r * KC + 32 * ((c16 >> 1) ^ (r & 3)) + 16 * (c16 & 1),
                  a.xq + (size_t)stok[r] * kDimP + c * KC + 16 * c16, r < rows, pol_x);
     }
-    if (tid < mt * 16)
-      cp_async8<H>(sS0 + buf * TR * (KC / 32) + tid * (KC / 32),
-                   a.xs + (size_t)stok[tid] * kKB1P + c * (KC / 32), tid < rows, pol_x);
+    if (tid < mt * 16) {
+      const uint32_t dst = sS0 + (buf * TR + tid) * (KC / 32);
+      const uint8_t* src = a.xs + (size_t)stok[tid] * kKB1P + c * (KC / 32);
+      if constexpr (KC == 128) cp_async4<H>(dst, src, tid < rows, pol_x);
+      else cp_async8<H>(dst, src, tid < rows, pol_x);
+    }
     cp_async_commit();
   };
   const uint8_t* w1p = a.w.w1 + (size_t)e * kW13P + ((size_t)nq * kP1P * 32 + lane) * 16;
   const uint8_t* w3p = a.w.w3 + (size_t)e * kW13P + ((size_t)nq * kP1P * 32 + lane) * 16;
   const uint8_t* s1p = a.w.s1 + (size_t)e * kS13P + ((size_t)nq * kP1P * 8 + g) * 4;
   const uint8_t* s3p = a.w.s3 + (size_t)e * kS13P + ((size_t)nq * kP1P * 8 + g) * 4;
-  // the L2 prefetch of a chunk: lanes 0-15 the 16 lines of this warp's w1 rows, 16-31 of w3's, lanes 0
-  // and 1 the line of s1's and s3's
+  // Prefetch 4*KU lines from each weight matrix, plus one scale line each.
   const uint8_t* wpf = (lane < 16 ? a.w.w1 : a.w.w3) + (size_t)e * kW13P + (size_t)nq * kP1P * 512 + (lane & 15) * 128;
   const uint8_t* spf = (lane & 1 ? a.w.s3 : a.w.s1) + (size_t)e * kS13P + (size_t)nq * kP1P * 32;
   uint4 wa[KU][2], wb[KU][2];
@@ -1513,7 +1519,7 @@ __global__ void __launch_bounds__(128) k_moe_up_p(MoePArgs a) {
       }
     }
     if (const int pf = p0 + a.upf * KU; a.upf && pf < kP1P) {
-      prefetch_l2(wpf + (size_t)pf * 512);
+      if ((lane & 15) < 4 * KU) prefetch_l2(wpf + (size_t)pf * 512);
       if (lane < 2) prefetch_l2(spf + (size_t)pf * 32);
     }
   };
@@ -1576,25 +1582,40 @@ __global__ void __launch_bounds__(128) k_moe_up_p(MoePArgs a) {
       }
   };
 
-  load_a(0, 0);
-  load_w(wa, sa, 0);
-  for (int c = 0; c < NCH; c += 2) {
-    load_a(1, c + 1);
-    load_w(wb, sb, (c + 1) * KU);
-    cp_async_wait<1>();
-    __syncthreads();
-    compute(wa, sa, 0, c * KU);
-    __syncthreads();
-    if (c + 2 < NCH) {
-      load_a(0, c + 2);
-      load_w(wa, sa, (c + 2) * KU);
-      cp_async_wait<1>();
-    } else {
-      cp_async_wait<0>();
+  // Keep activations double-buffered. With twelve warps, only one weight
+  // chunk can stay live without spilling the compressed-scale specialization.
+  if constexpr (Groups == 3) {
+    load_a(0, 0);
+    for (int c = 0; c < NCH; ++c) {
+      if (c + 1 < NCH) load_a((c + 1) & 1, c + 1);
+      load_w(wa, sa, c * KU);
+      if (c + 1 < NCH) cp_async_wait<1>();
+      else cp_async_wait<0>();
+      __syncthreads();
+      compute(wa, sa, c & 1, c * KU);
+      __syncthreads();
     }
-    __syncthreads();
-    compute(wb, sb, 1, (c + 1) * KU);
-    __syncthreads();
+  } else {
+    load_a(0, 0);
+    load_w(wa, sa, 0);
+    for (int c = 0; c < NCH; c += 2) {
+      load_a(1, c + 1);
+      load_w(wb, sb, (c + 1) * KU);
+      cp_async_wait<1>();
+      __syncthreads();
+      compute(wa, sa, 0, c * KU);
+      __syncthreads();
+      if (c + 2 < NCH) {
+        load_a(0, c + 2);
+        load_w(wa, sa, (c + 2) * KU);
+        cp_async_wait<1>();
+      } else {
+        cp_async_wait<0>();
+      }
+      __syncthreads();
+      compute(wb, sb, 1, (c + 1) * KU);
+      __syncthreads();
+    }
   }
 
   // SwiGLU (gate and up of the same columns sit in this thread), routing weight, bf16 -> sH
@@ -1619,11 +1640,11 @@ __global__ void __launch_bounds__(128) k_moe_up_p(MoePArgs a) {
   __syncthreads();
   // Vectorized 4-lane-per-32-block epilogue (hardware e4m3x4_hw + 8-byte L2::evict_last stores).
   // Loop to TR * 2 (multiple of 32) so quant8's __shfl_xor_sync stays 100% warp-converged.
-  for (int u = tid >> 2; u < mt * 32; u += 32) {
+  for (int u = (tid % 128) >> 2; u < mt * 32; u += 32) {
     const int r = u >> 1, jb = u & 1, c = 32 * jb + 8 * (lane & 3);
     const int sr = r < rows ? r : 0;
     float v[8];
-    bf16x8(*reinterpret_cast<const uint4*>(&sH[sr][c]), v);
+    bf16x8(*reinterpret_cast<const uint4*>(&sH[sr][group * 64 + c]), v);
     uint32_t ex;
     const uint2 qv = quant8(v, ex);
     if (r < rows) {
@@ -4500,6 +4521,14 @@ void moe_prefill_sliced(const uint8_t* xq, const uint8_t* xs, int M, const int* 
         launch_pdl(cs13 ? (h ? k_moe_up_p_fp4<4, true, true> : k_moe_up_p_fp4<4, false, true>)
                         : (h ? k_moe_up_p_fp4<4, true> : k_moe_up_p_fp4<4, false>),
                    dim3(kInterP / 64, maxt), dim3(128), 0, st, true, a);
+#if DSGB10_TRIAL_E2
+    } else if (cfg.wide_up) {
+      static_assert(kInterP == 3 * 192);
+      if (tr != 64 || fused || ag_s != 1) die("E2: incompatible MoE tile or gather");
+      launch_pdl(cs13 ? (h ? k_moe_up_p<2, true, true, 64, 3> : k_moe_up_p<2, false, true, 64, 3>)
+                      : (h ? k_moe_up_p<2, true, false, 64, 3> : k_moe_up_p<2, false, false, 64, 3>),
+                 dim3(kInterP / 192, maxt), dim3(384), 0, st, true, a);
+#endif
     } else if (tr == 16) {
       launch_pdl(cs13 ? (h ? k_moe_up_p<4, true, true, 16> : k_moe_up_p<4, false, true, 16>)
                       : (h ? k_moe_up_p<4, true, false, 16> : k_moe_up_p<4, false, false, 16>),

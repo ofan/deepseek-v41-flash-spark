@@ -1,4 +1,4 @@
-"""Offline E1 parity and Q1 retention gate. Never contacts a model or a service."""
+"""Offline E1/E2 parity and Q1 retention gate. Never contacts a model or a service."""
 
 import argparse
 import json
@@ -9,9 +9,10 @@ from pathlib import Path
 LOCK = json.loads(
     (Path(__file__).resolve().parents[1] / "sources.lock.json").read_text()
 )["flash_1214"]
+EXACT_ARMS = ("E1", "E2")
 FAMILIES = {"mmlu", "gpqa", "code", "tools", "needle"}
 TRACE = re.compile(
-    r"moe-trial rank=([0-3]) rows=([1-9][0-9]*) layer=([0-9]+) path=(base|E1|Q1)"
+    r"moe-trial rank=([0-3]) rows=([1-9][0-9]*) layer=([0-9]+) path=(base|E1|E2|Q1)"
 )
 
 
@@ -91,7 +92,7 @@ def check_trace(lines, tokens, arm, mask):
         size = rows[start][0]
         consumed += size
         for layer in range(20):
-            eligible = size > 2520 and (arm == "E1" or (mask >> layer) & 1)
+            eligible = size > 2520 and (arm in EXACT_ARMS or (mask >> layer) & 1)
             expected = arm if eligible else "base"
             require(
                 rows[start + layer] == (size, layer, expected),
@@ -110,7 +111,7 @@ def digest(value):
 
 def evaluate(plan, ref, cand, arm, mask=0):
     require(
-        (arm == "E1" and mask == 0) or (arm == "Q1" and 0 < mask < 1 << 20),
+        (arm in EXACT_ARMS and mask == 0) or (arm == "Q1" and 0 < mask < 1 << 20),
         "invalid arm or mask",
     )
     p, a, b = map(index, (plan, ref, cand))
@@ -166,10 +167,10 @@ def evaluate(plan, ref, cand, arm, mask=0):
             and y["mask"] == mask,
             "candidate identity",
         )
-        if arm == "E1":
+        if arm in EXACT_ARMS:
             require(
                 x["mode"] == "exact" and x["config_sha256"] == y["config_sha256"],
-                "unmatched E1 runtime",
+                f"unmatched {arm} runtime",
             )
             if x["output_sha256"] != y["output_sha256"] or x["passed"] != y["passed"]:
                 changes.append(key)
@@ -194,13 +195,13 @@ def evaluate(plan, ref, cand, arm, mask=0):
         "controls": report(controls),
         "long_by_family": results,
         "long_only": pooled,
-        "parity_failures": changes if arm == "E1" else None,
+        "parity_failures": changes if arm in EXACT_ARMS else None,
     }
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("arm", choices=("E1", "Q1"))
+    parser.add_argument("arm", choices=("E1", "E2", "Q1"))
     for name in ("plan", "reference", "candidate"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--mask", type=lambda s: int(s, 0), default=0)
@@ -216,7 +217,7 @@ def main():
         parser.error(str(e))
     ok = (
         not result["parity_failures"]
-        if opts.arm == "E1"
+        if opts.arm in EXACT_ARMS
         else result["long_only"]["lower95"] >= opts.target / 100
     )
     print(json.dumps(dict(result, gate_passed=ok), indent=2))

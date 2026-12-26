@@ -434,6 +434,9 @@ struct MoePCfg {
   const uint8_t* sh_xq4 = nullptr;  // Wave 6A: MXFP4 shared-expert activations (uses w.sh_w1_4/w3_4/w2_4)
   const uint8_t* sh_xs4 = nullptr;
   int tile_rows = 0;                // Wave 11C: 16 or 32 for small-bucket wide decode MoE (0: default 64)
+#if DSGB10_TRIAL_E2
+  bool wide_up = false;             // Native encoder W1/W3 only, never a decode or FP4 fallback.
+#endif
 };
 void quant_mxf4_perm_p(const __nv_bfloat16* x, int M, int K, uint8_t* xq4, uint8_t* xs4, cudaStream_t st);
 // Direct launcher for k_gemm_mxf4_k128_p / k_gemm_mxf4_k128_tma (tma_mode: -1 = auto [M>=128], 0 = LDGSTS, 1 = TMA A2D+W4D+S3D).

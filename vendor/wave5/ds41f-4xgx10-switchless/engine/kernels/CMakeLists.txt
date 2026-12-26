@@ -37,3 +37,8 @@ target_link_libraries(wave4p_tma_test dsk_kernels)
 
 add_executable(wave4s_fp4_tma_test tests/wave4s_fp4_tma_test.cu)
 target_link_libraries(wave4s_fp4_tma_test dsk_kernels)
+
+if(DSGB10_TRIAL_E2)
+  add_executable(test_e2_up tests/test_e2_up.cu)
+  target_link_libraries(test_e2_up dsk_kernels)
+endif()

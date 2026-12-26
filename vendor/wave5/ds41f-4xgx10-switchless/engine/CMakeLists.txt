@@ -24,6 +24,14 @@ set(CMAKE_CUDA_FLAGS_RELEASE "-O3")
 
 include_directories(${CMAKE_CURRENT_SOURCE_DIR})
 
+option(DSGB10_TRIAL_E2 "Share native prefill W1/W3 activation gathers across 192 columns" OFF)
+if(DSGB10_TRIAL_E2)
+  if(DSGB10_TRIAL_E1 OR DSGB10_TRIAL_Q1_MASK)
+    message(FATAL_ERROR "E2 requires a separate build with E1 and Q1 disabled")
+  endif()
+  add_compile_definitions(DSGB10_TRIAL_E2=1)
+endif()
+
 foreach(dir common weights comm kernels attn dspark engram model server tests)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${dir}/CMakeLists.txt)
     add_subdirectory(${dir})
