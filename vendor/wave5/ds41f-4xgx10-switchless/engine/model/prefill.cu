@@ -1699,6 +1699,17 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
     }
   }
   CUDA_CHECK(cudaEventRecord(ev_pf[2], st));
+#ifdef DSGB10_TRIAL_REPLAY_TRACE
+  // Serial cold qualification only. Record the actual chunk after dispatch,
+  // not the requested mode: a checkpoint may sample before a short exact tail.
+  static_assert(!moe_trial::enabled, "isolate replay from kernel trials");
+  bool native = p.dp_attn && p.dp_attn32 && p.dp_sh && !p.woa_fp8 && !p.moe_at && !p.moe_at_bf16 &&
+                !p.moe_bf16rs && !p.moe_fp4 && !p.dense_fp4 && p.moe_det && !p.fp8_layers &&
+                !p.ced_pyramid && !p.ced_min_skip && loop_depth < 2;
+  for (int L = 2; L < kLayers; ++L) native = native && p.idx_topk[L] == kIdxTopk;
+  std::fprintf(stderr, "native-replay rank=%d start=%d rows=%d ced=%d sample=%d replay=%d native=%d\n",
+               rank, a, M, int(ced), int(sp != nullptr), ced && sp ? p.ced_replay_n() : 0, int(native));
+#endif
   const int Mh = ced ? ced_final_rows(p.ced_pyramid) : M;  // the rows of the pass the head reads
   uint64_t n = ~0ull;
   if (sp) {  // the last row through the head and the sampling, as a step of one row

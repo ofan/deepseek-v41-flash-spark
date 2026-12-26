@@ -11,6 +11,14 @@ endif()
 target_compile_definitions(dsmodel PRIVATE DSGB10_TRIAL_E1=$<BOOL:${DSGB10_TRIAL_E1}>
     DSGB10_TRIAL_Q1_MASK=${DSGB10_TRIAL_Q1_MASK}ULL)
 
+option(DSGB10_TRIAL_REPLAY_TRACE "Emit cold serial native replay qualification receipts" OFF)
+if(DSGB10_TRIAL_REPLAY_TRACE)
+  if(DSGB10_TRIAL_E1 OR DSGB10_TRIAL_E2 OR DSGB10_TRIAL_E3 OR DSGB10_TRIAL_Q1_MASK)
+    message(FATAL_ERROR "Replay qualification requires the unmodified MoE path")
+  endif()
+  target_compile_definitions(dsmodel PRIVATE DSGB10_TRIAL_REPLAY_TRACE=1)
+endif()
+
 add_executable(coll_tests tests/coll_tests.cu)
 target_include_directories(coll_tests PRIVATE ${CMAKE_SOURCE_DIR}/attn/tests)
 target_link_libraries(coll_tests dsmodel)

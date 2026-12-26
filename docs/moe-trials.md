@@ -78,3 +78,83 @@ python3 scripts/moe_gate.py Q1 plan.jsonl original.jsonl candidate-q1.jsonl --ma
 ```
 
 E1, E2 and E3 compare against `exact`; F3 compares against `fast`. Require identical runtime policy within each pair; any output hash or grading difference fails. This is generated-token parity, not logit equality. Q1 compares `official` to `Q1` with steering off. For a separate steering-on run use `matched-native`, not an official claim. Report unmodified Fast on the same tasks separately to attribute improvements. Q1 scores retained reference successes, not net score; the one-sided 95% exact binomial lower bound on **long inputs only** must reach the selected target. With zero losses this needs at least 149 independent long reference successes for 98%, or 299 for 99%. Report family counts and losses separately; the pooled bound is not a guarantee per family. Exit 0 passes, 1 fails the quality threshold, 2 rejects malformed or incomplete inputs. No performance claim follows from a quality pass.
+
+## Native FP8 MoE: isolate flat decoder replay
+
+This experiment changes **how many positions the decoder sees**, not the MoE
+kernel. The full-forward control uses `--mode serve --exact`; the candidate
+uses `--mode serve` without `--exact`. Explicitly set `--prefill-rows 8192
+--small-rows 8` on **both** (the implicit chunk sizes differ). Keep the same
+stock 1214 packs, tokenizer, frontend, native ordered MoE and all other policy.
+`--exact` alone does not disable Fast quantization. `--ced` is not the serve
+switch. Use `NATIVE` in `scripts/native_replay_gate.py` for required effective
+values and omit every `UNSET` key, including OEA. These are constraints, not a
+launcher. Disable loop adapters, dynamic tuning, prefix reuse across requests,
+packed batching and graph capture. Never mix state, clients or trials.
+
+For cold inputs of at least 128 positions the encoder runs over the prefix,
+including layer 20's projection. Instead of a full decoder pass, layers 20–39
+replay a 128-position window ending at the sampling boundary. Earlier decoder
+states are not computed as in full forward. This is **not** a lossless claim.
+A text prompt of 65,536 positions checkpoints at 65,534: seven 8,192-row
+chunks and one 8,190-row chunk, replay `[65406,65534)`, then two ordinary step
+rows. An image span suppresses this checkpoint. A 127-position cold prompt
+must not replay. A 128-position prompt replays the entire input, so it is not
+useful evidence of quality on a shortened decoder history.
+
+### Offline checks
+
+```sh
+python3 scripts/native_replay_gate.py plan.json
+python3 scripts/native_replay_gate.py plan.json exact-a.json replay.json exact-b.json
+```
+
+These commands only read local files. Plan-only validation is **not** a pass.
+The scorer compares the same build in three fresh TP4 invocations, never a
+Fast or official-model baseline. Run separately for GLP off and `0.75:1-39`.
+Inputs are single JSON objects. Use `fingerprint` in the script for SHA-256 of
+canonical JSON (sorted keys, compact separators, ASCII escapes); see
+`tests/test_native_replay.py` for synthetic examples, not model evidence.
+
+* Freeze `model`, `shards`, `tokenizer` as for `moe_gate.py`, `glp`,
+  `sampling: greedy`, integer `target` (98 or 99), `build_sha256` of the traced
+  executable, `config_sha256` and ordered `tasks` before collecting results.
+  Each task needs `id`, `family`, `split`, `thinking` (`on`/`off`),
+  `input_tokens`, `max_tokens`, `dataset_sha256`, `grader_sha256`,
+  `item_sha256` (unpadded independent source item), `prompt_sha256` (formatted
+  token IDs plus any media digests). Use held-out MMLU, GPQA, code, tools and
+  needle items, each ≥2,521 tokens, both thinking modes across held-out items,
+  and at least one ≥64,000-token needle. Use `split: control` for vision, JSON
+  and `probe` cases at 127/128/129/130/8195. Include distinct red and blue
+  images and a nontrivial code task; do not count padded replicas as new items.
+* In each leg record `plan_sha256`, `build_sha256`, `config_sha256`, four
+  distinct rank `invocation_ids` in rank order, `mode` (`exact`, `replay128`,
+  `exact` respectively), `profile` and ordered `rows`. Use a trusted collector
+  to verify matching builds and effective policy on every rank. `profile` is
+  the complete normalized runtime policy including `glp`, numeric values for
+  `NATIVE`, and boolean `exact`; fingerprint that object **excluding only
+  `exact`** for `config_sha256`. Normalize host-local paths to artifact digests.
+* Each row: `id`, `task_sha256`, observed `prompt_sha256` and `input_tokens`,
+  `cached_tokens: 0`, `completion_tokens`, `finish` (`stop` or `tool_calls`),
+  `status: complete` only after transport, generation and grading complete,
+  boolean `passed`, `output_sha256` of generated token IDs including reasoning
+  and tool output, and `trace`. Probes also need the finite chosen-token
+  `logprobs` array. The collector must verify semantic answers, thinking mode,
+  tool arguments, JSON validity, no truncation and no cache hits independently.
+* **Future authorized isolated collection only:** configure one clean build
+  with `-DDSGB10_TRIAL_REPLAY_TRACE=ON` and E1/E2/E3/Q1 disabled. For each
+  serial request capture only its raw `native-replay` lines from all ranks,
+  preserving rank-local order. No padding, warm starts or unrelated requests.
+  Trace records host dispatch after the replay call, not CUDA completion or
+  evidence of all launch flags. Never time a trace build. No production defaults
+  are changed. Do not manufacture traces for historical performance samples.
+
+The gate rejects unstable exact repeats, missing evidence and profile drift
+(exit 2). It reports observed output and probe differences separately from
+retention. Only independent long reference successes count toward the pooled
+one-sided 95% bound (149/299 with no losses for 98/99% respectively). Strict
+qualification also requires no changed output hashes, grades or probe
+logprobs, and both sides must pass controls, tools and needles. Exit 1 means
+insufficient confidence or failed equivalence; 0 means this finite screen
+passed, **not** full-logit equality, KL, per-family confidence, warm KV parity,
+or authorization to deploy.
