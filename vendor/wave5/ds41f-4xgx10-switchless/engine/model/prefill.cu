@@ -25,6 +25,7 @@
 // last 128 positions' layer-20 input (ced_keep). The chunk that samples then replays layers 20-39 over
 // [P - 128, P) as a chunk of 128 rows whose window starts at P - 128 (ced_replay), and the head reads it.
 #include "model/prefill.h"
+#include "model/moe_trial.h"
 
 namespace dsk {
 void moe_prefill_sliced(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, int E,
@@ -327,7 +328,8 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
         CUDA_CHECK(cudaMemcpy2DAsync(g.sh_s2 + r * srow_p, srow_f, tmp_sob + r * sslice, srow_p, srow_p, kDim / 32,
                                      cudaMemcpyDeviceToDevice, st));
       }
-      if ((p.dense_fp4 & 8) && p.moe_fp4 && !p.moe_det && L >= 2 && !p.fp8_layer(L)) {
+      if ((p.dense_fp4 & 8) && p.moe_fp4 && !p.moe_det && L >= 2 && !p.fp8_layer(L) &&
+          !(moe_trial::selected(L) && p.moe_at > 0)) { // mk4 frees FP8 shared weights; retain for fallback.
         auto mk4 = [&](uint8_t*& W8, uint8_t*& S8, int N, int K, uint8_t*& W4, uint8_t*& S4) {
           W4 = dalloc<uint8_t>((size_t)N * K / 2);
           S4 = dalloc<uint8_t>((size_t)N * K / 32);
@@ -776,7 +778,8 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
         dsk::gemm_fp8_p(p.oq, p.os, n, &wob_seg, 1, kRanks * kOPart, st);
       }
       if (pr) prof_rec(p, Prefill::kPrAttnBnd, st);
-      const bool fp4_ffn = p.moe_fp4 && !p.moe_det && !fp8_L && p.moe_at > 0 && !dsk::moe_prefill_fuses(M) && L < 20;
+      const bool fp4_ffn = p.moe_fp4 && !p.moe_det && !fp8_L && p.moe_at > 0 && !dsk::moe_prefill_fuses(M) &&
+                           L < 20 && !moe_trial::selected(L);
       static const bool ag_split_a = [] {
         const char* e = std::getenv("DSGB10_PF_AG_SPLIT");
         return !e || std::atoi(e) != 0;
@@ -823,7 +826,8 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
         boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb, fp4_ffn);
       }
     } else {
-      const bool fp4_ffn = p.moe_fp4 && !p.moe_det && !fp8_L && p.moe_at > 0 && !dsk::moe_prefill_fuses(M) && L < 20;
+      const bool fp4_ffn = p.moe_fp4 && !p.moe_det && !fp8_L && p.moe_at > 0 && !dsk::moe_prefill_fuses(M) &&
+                           L < 20 && !moe_trial::selected(L);
       static const bool ag_split_a = [] {
         const char* e = std::getenv("DSGB10_PF_AG_SPLIT");
         return !e || std::atoi(e) != 0;
@@ -998,7 +1002,8 @@ void Model::Impl::ffn_p(int L, int M) {
   const bool fuses = dsk::moe_prefill_fuses(M);
   const bool dp_sh = p.dp_sh && L < 20 && !fuses;
   const bool fp8_L = p.fp8_layer(L);
-  const bool det_moe = p.moe_det || fp8_L;
+  const bool q1 = moe_trial::fallback(L, p.moe_fp4, p.moe_det, fp8_L, p.moe_at, fuses);
+  const bool det_moe = p.moe_det || fp8_L || q1;
   const bool moe_fp4 = p.moe_fp4 && !det_moe && L < 20 && !fuses && p.moe_at > 0;
   const bool moe_bf16rs = p.moe_bf16rs && !det_moe;
   const bool use_at = !fuses && p.moe_at > 0 && !det_moe;
@@ -1015,7 +1020,11 @@ void Model::Impl::ffn_p(int L, int M) {
   const bool rep_moe_opt = rep_moe_env && fuses && !moe_fp4 && M <= 256;
   const int ag_s = p.ag_slices;
   p.ag_slices = 1;
-  const bool early_ag = (ag_s == 1) && (((dp_sh && had_fp4) || (!dp_sh && rep_moe_opt)) && ag_split);
+  // bndA already wrote local yq/ys. Send those first; router reads p.y,
+  // not yq/ys. Keep the second event for indices/weights and existing join.
+  const bool e1 = moe_trial::overlap(p.dp_attn, dp_sh, p.moe_fp4, p.dense_fp4, p.moe_bf16rs,
+                                     p.moe_at_bf16, ag_s, ag_split);
+  const bool early_ag = e1 || (ag_s == 1 && ag_split && ((dp_sh && had_fp4) || (!dp_sh && rep_moe_opt)));
   const comm::AgSeg ag[4] = {
       moe_fp4 ? comm::AgSeg{p.yq4 + (size_t)r0 * (kDim / 2), p.yq4, (size_t)Q * (kDim / 2)}
               : comm::AgSeg{p.yq + (size_t)r0 * kDim, p.yq, (size_t)Q * kDim},
@@ -1162,6 +1171,16 @@ void Model::Impl::ffn_p(int L, int M) {
     }
   }
   rs_join(p, st);
+  // Host dispatch evidence only, not a GPU completion or timing receipt.
+  // Use on isolated, serialized requests with graph capture disabled.
+  if constexpr (moe_trial::enabled) {
+    static const bool trace = [] {
+      const char* v = std::getenv("DSGB10_TRIAL_TRACE");
+      return v && std::atoi(v) == 1;
+    }();
+    if (trace && L < 20)
+      std::fprintf(stderr, "moe-trial rank=%d rows=%d layer=%d path=%s\n", rank, M, L, e1 ? "E1" : q1 ? "Q1" : "base");
+  }
   if (pr) prof_rec(p, Prefill::kPrFfnBnd, st);
   if (n > 0) {
     if (fuses && !use_fuse_bf16rs) ops::f32_to_bf16(p.ysum, p.sub, n * kDim, st);
@@ -1893,7 +1912,8 @@ void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const i
         const dsk::Fp8Seg wob_seg{g.wob_all, g.sob_all, p.sub, kDim};
         dsk::gemm_fp8_p(p.oq, p.os, n, &wob_seg, 1, kRanks * kOPart, st);
       }
-      const bool fp4_ffn = p.moe_fp4 && !p.moe_det && !fp8_L && p.moe_at > 0 && !dsk::moe_prefill_fuses(M) && L < 20;
+      const bool fp4_ffn = p.moe_fp4 && !p.moe_det && !fp8_L && p.moe_at > 0 && !dsk::moe_prefill_fuses(M) &&
+                           L < 20 && !moe_trial::selected(L);
       p.ag_slices = 1;
       boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb, fp4_ffn);
     } else {

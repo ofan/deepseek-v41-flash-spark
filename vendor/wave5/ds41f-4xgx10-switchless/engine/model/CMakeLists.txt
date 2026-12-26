@@ -2,6 +2,15 @@ add_library(dsmodel STATIC model.cu ops.cu fused.cu sample.cu prefill.cu state.c
 target_include_directories(dsmodel PUBLIC ${CMAKE_SOURCE_DIR})
 target_link_libraries(dsmodel PUBLIC dsattn dsk_kernels dsgb10_comm engram dsw_loader dspark)
 
+# Isolated trial builds only. Use the identical artifact across all TP ranks.
+option(DSGB10_TRIAL_E1 "Start native FP8 all-gather before router" OFF)
+set(DSGB10_TRIAL_Q1_MASK "0" CACHE STRING "Native MoE fallback encoder mask (decimal or hex)")
+if(NOT DSGB10_TRIAL_Q1_MASK MATCHES "^(0|[1-9][0-9]*|0[xX][0-9a-fA-F]+)$")
+  message(FATAL_ERROR "Invalid DSGB10_TRIAL_Q1_MASK")
+endif()
+target_compile_definitions(dsmodel PRIVATE DSGB10_TRIAL_E1=$<BOOL:${DSGB10_TRIAL_E1}>
+    DSGB10_TRIAL_Q1_MASK=${DSGB10_TRIAL_Q1_MASK}ULL)
+
 add_executable(coll_tests tests/coll_tests.cu)
 target_include_directories(coll_tests PRIVATE ${CMAKE_SOURCE_DIR}/attn/tests)
 target_link_libraries(coll_tests dsmodel)
