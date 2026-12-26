@@ -158,3 +158,48 @@ logprobs, and both sides must pass controls, tools and needles. Exit 1 means
 insufficient confidence or failed equivalence; 0 means this finite screen
 passed, **not** full-logit equality, KL, per-family confidence, warm KV parity,
 or authorization to deploy.
+
+### Private multiple-choice inputs for native replay
+
+`scripts/prepare_native_mcq.py` is an offline source adapter, not a runner.
+Use Python 3.10+ with `pyarrow` and a private, ignored source directory. Supply
+these publisher files (all SHA-256 pins are enforced before parsing):
+
+* [CAIS MMLU](https://huggingface.co/datasets/cais/mmlu/tree/c30699e8356da336a370243923dbaf21066bb9fe/all)
+  (MIT): `all/{split}-00000-of-00001.parquet` for test, dev, validation and
+  auxiliary_train. Name them `mmlu.parquet`, `dev.parquet`, `validation.parquet`
+  and `auxiliary_train.parquet`, respectively. Only test items are eligible.
+* [GPQA by Irving David Rein](https://github.com/idavidrein/gpqa/tree/56686c06f5e19865c153de0fdb11be3890014df7)
+  ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)): `dataset.zip`,
+  `README.md` as `pinned-author.md` and `prompts/chain_of_thought_examples.json`
+  as `chain_of_thought_examples.json`. The adapter uses the authors' published
+  archive instructions and Diamond CSV only. Keep examples and keys private;
+  never commit, publish, train on or send them to external inference services.
+
+Supply a reviewed JSON array of SHA-256 hex digests of previously exposed
+question stems (`stem` uses UTF-8 after NFKC, case folding and whitespace
+collapse). Never silently replace a missing exclusion list with an empty one.
+
+```sh
+umask 077
+python3 scripts/prepare_native_mcq.py .tmp/sources .tmp/exposed.json .tmp/mcq-v1
+```
+
+The fixed seed ranks normalized stems, not answers. Both copies of repeated
+stems are dropped, as are training, dev, validation and author few-shot matches,
+blank or duplicate choices, and ambiguous GPQA option references. Keep all 50
+items per family. MMLU preserves choice order; GPQA distractors are permuted
+and correct positions balanced within alternating thinking strata. `manifest.json`
+binds source revisions, exclusions, counts and file digests. The two family
+JSONL files include source row offsets and keys. Only `requests.jsonl` contains
+request bodies; keep `keys.jsonl` separate. Send only the `request` object in
+an authorized isolated collection. Compare the trimmed final answer to the exact
+uppercase key after validating completion, thinking, cache and finish metadata.
+
+These are **long-context adaptations**, not standard benchmark scores. The
+ledger is context, not an independent question. Use the pinned frontend to
+measure formatted token counts and hash the IDs before adding tasks to a frozen
+plan. Review contamination and independence separately: normalized-stem checks
+cannot establish training non-exposure or rule out paraphrases. Do not replace
+misses, pool GLP arms, or count generated template variants as independent
+without justification. This step neither runs nor relaxes the A/R/A gate.
