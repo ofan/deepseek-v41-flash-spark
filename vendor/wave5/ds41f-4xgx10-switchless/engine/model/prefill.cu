@@ -1007,6 +1007,13 @@ void Model::Impl::ffn_p(int L, int M) {
   const bool moe_fp4 = p.moe_fp4 && !det_moe && L < 20 && !fuses && p.moe_at > 0;
   const bool moe_bf16rs = p.moe_bf16rs && !det_moe;
   const bool use_at = !fuses && p.moe_at > 0 && !det_moe;
+#if DSGB10_TRIAL_E3
+  const auto w2 = moe_trial::w2_path(L, fuses, p.moe_fp4, p.dense_fp4, p.moe_bf16rs,
+                                     p.moe_at_bf16, use_at, moe_fp4, M, dsk::moe_prefill_l2(),
+                                     dsk::moe_prefill_register_w2());
+#else
+  constexpr auto w2 = moe_trial::W2::base;
+#endif
   const PLayer& g = p.pl[L];
   const bool had_fp4 = moe_fp4 && p.dp_attn && L < 20;
   static const bool ag_split = [] {
@@ -1113,9 +1120,13 @@ void Model::Impl::ffn_p(int L, int M) {
   dsk::MoePCfg mc;
   mc.phases = (dp_sh || ll) ? (1 | 4) : (1 | 2 | 4);
   mc.fp4_act = moe_fp4;
-  const bool e2 = moe_trial::wide_up(L, fuses, p.moe_fp4, p.dense_fp4, p.moe_bf16rs, p.moe_at_bf16, ag_s);
 #if DSGB10_TRIAL_E2
-  mc.wide_up = e2;
+  const bool e2 = moe_trial::configure_up(mc, L, fuses, p.moe_fp4, p.dense_fp4, p.moe_bf16rs, p.moe_at_bf16, ag_s);
+#else
+  constexpr bool e2 = false;
+#endif
+#if DSGB10_TRIAL_E3
+  mc.w2_reuse = w2 == moe_trial::W2::exact && !use_at;
 #endif
   if (rep_moe_opt) {
     mc.tile_rows = 32;
@@ -1144,7 +1155,11 @@ void Model::Impl::ffn_p(int L, int M) {
         return e && std::atoi(e) != 0;
       }();
       if (!zero_on_consume) CUDA_CHECK(cudaMemsetAsync(sbuf, 0, strip_bytes, st));
-      dsk::moe_prefill_down_at(p.moe_ws, M, kExperts, w.moe, sbuf, p.moe_at_bf16, c * scols, scols, st, moe_fp4);
+      dsk::moe_prefill_down_at(p.moe_ws, M, kExperts, w.moe, sbuf, p.moe_at_bf16, c * scols, scols, st, moe_fp4
+#if DSGB10_TRIAL_E3
+                               , w2 != moe_trial::W2::base
+#endif
+                               );
       cs_after(p, st, c);
       dsk::moe_strip_rs(ch, p.moe_ws, sbuf, p.moe_at_bf16, !dp_sh, dp_sh ? p.sh_sub : nullptr, M, kExperts, Q,
                         c * scols, scols, p.sub, kDim, moe_bf16rs, p.cs, pf_rsb()[1]);
@@ -1183,8 +1198,9 @@ void Model::Impl::ffn_p(int L, int M) {
       return v && std::atoi(v) == 1;
     }();
     if (trace && L < 20)
-      std::fprintf(stderr, "moe-trial rank=%d rows=%d layer=%d path=%s\n", rank, M, L,
-                   e1 ? "E1" : e2 ? "E2" : q1 ? "Q1" : "base");
+      std::fprintf(stderr, "moe-trial rank=%d rows=%d layer=%d path=%s down=%d fused=%d\n", rank, M, L,
+                   e1 ? "E1" : e2 ? "E2" : q1 ? "Q1" : w2 == moe_trial::W2::exact ? "E3" :
+                   w2 == moe_trial::W2::fast ? "F3" : "base", dsk::moe_prefill_down_mode(), int(fuses));
   }
   if (pr) prof_rec(p, Prefill::kPrFfnBnd, st);
   if (n > 0) {

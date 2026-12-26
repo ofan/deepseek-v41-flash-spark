@@ -436,6 +436,8 @@ struct MoePCfg {
   int tile_rows = 0;                // Wave 11C: 16 or 32 for small-bucket wide decode MoE (0: default 64)
 #if DSGB10_TRIAL_E2
   bool wide_up = false;             // Native encoder W1/W3 only, never a decode or FP4 fallback.
+#elif DSGB10_TRIAL_E3
+  bool w2_reuse = false;            // Nonfused ordered W2; strip path passes its own flag.
 #endif
 };
 void quant_mxf4_perm_p(const __nv_bfloat16* x, int M, int K, uint8_t* xq4, uint8_t* xs4, cudaStream_t st);
@@ -446,6 +448,11 @@ void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, co
                  const MoeWeights& w, void* ws, float* y, cudaStream_t st, MoePCfg cfg = MoePCfg{});
 // Whether moe_prefill runs the combine inside the down kernel at M rows (outputs kept in L2).
 bool moe_prefill_fuses(int M);
+int moe_prefill_down_mode();  // Effective combine override for offline dispatch receipts.
+#if DSGB10_TRIAL_E3
+int moe_prefill_l2();
+bool moe_prefill_register_w2();
+#endif
 // For chunks it does not fuse: the combine of output columns [col0, col0 + cols) (multiples of 128;
 // down done for them) fused into their reduce-scatter by rows over the ring. Rank k gets rows
 // [k rq, (k + 1) rq) (rows past M count as zeros): the four ranks' sums added in rank order and
@@ -456,7 +463,11 @@ void moe_combine_rs(const comm::DevChannel& ch, void* ws, int M, int E, int rq, 
                     __nv_bfloat16* out, size_t ld_out, cudaStream_t st, int blocks = 32,
                     const __nv_bfloat16* sh_sub = nullptr, bool bf16_wire = false);
 void moe_prefill_down_at(void* ws, int M, int E, const MoeWeights& w, void* y_strip, bool bf16_strip, int col0,
-                         int cols, cudaStream_t st, bool fp4_act = false);
+                         int cols, cudaStream_t st, bool fp4_act = false
+#if DSGB10_TRIAL_E3
+                         , bool w2_reuse = false
+#endif
+                         );
 void moe_strip_rs(const comm::DevChannel& ch, void* ws, const void* y_strip, bool bf16_strip, bool add_ws_shout,
                   const __nv_bfloat16* sh_sub, int M, int E, int rq, int col0, int cols, __nv_bfloat16* out,
                   size_t ld_out, bool bf16_wire, cudaStream_t st, int blocks = 32);

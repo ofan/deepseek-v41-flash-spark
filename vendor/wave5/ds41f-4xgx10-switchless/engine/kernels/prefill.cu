@@ -17,8 +17,12 @@
 #include "common/check.h"
 #include "kernels/common.cuh"
 #include "kernels/dsk.h"
+#include "kernels/moe_fusion.h"
 #include "kernels/prefill_attn.h"
 #include "kernels/w4p_tma.cuh"
+#if DSGB10_TRIAL_E3
+#include "kernels/w2_reuse.h"
+#endif
 
 #include <sys/stat.h>
 #include <cstdio>
@@ -1250,7 +1254,19 @@ struct MoePArgs {
   int gcb;  // k_moe_down_g: column blocks per CTA
   int upf;  // k_moe_up_p: weights prefetched into L2 this many chunks past the registers' (0: none)
   int ag_slices, ag_q, ag_qs;  // Wave 4A: slice-major yq4/ys4 remapping when ag_slices > 1
+#if DSGB10_TRIAL_E3
+  int hot_rows = 0;
+#endif
 };
+
+__device__ __forceinline__ int w2_priority(const MoePArgs& a, int base, int rows) {
+  const int standard = a.l2 & 4 ? 2 : 0;
+#if DSGB10_TRIAL_E3
+  return w2_reuse::priority(a.hot_rows, base, rows, standard);
+#else
+  return standard;
+#endif
+}
 
 __device__ __forceinline__ int map_ag_tok(int tok, const MoePArgs& a) {
   if (a.ag_slices <= 1) return tok;
@@ -2353,7 +2369,7 @@ __device__ __forceinline__ void k_moe_down_p_body(MoePArgs a) {
   if (tile >= *a.ntiles) return;
   const int e = te.x, base = te.y, rows = te.z;
   const int mt = (rows + 15) / 16;  // m16 tiles with rows
-  const uint64_t pol_w = l2_policy((a.l2 & 2) && te.w <= TR), pol_h = l2_policy(a.l2 & 4 ? 2 : 0);
+  const uint64_t pol_w = l2_policy((a.l2 & 2) && te.w <= TR), pol_h = l2_policy(w2_priority(a, base, rows));
   const uint64_t pol_o = l2_policy(FUSED ? (a.l2 & 4 ? 2 : 0) : (a.l2 & 2 ? 1 : 0));
   const int nq0 = ng * 8 + 2 * warp;
   const uint32_t* cp[2] = {};  // CS: this warp's two tiles' code blocks and raw flags (bit p: step p)
@@ -2545,7 +2561,7 @@ __global__ void __launch_bounds__(128) k_moe_down_g(MoePArgs a) {
   const int e = te.x, base = te.y, rows = te.z;
   const int mt = (rows + 15) / 16;
   const uint64_t pol_w = l2_policy((a.l2 & 2) && te.w <= kTileRows);
-  const uint64_t pol_h = l2_policy(a.l2 & 4 ? 2 : 0);
+  const uint64_t pol_h = l2_policy(w2_priority(a, base, rows));
   const uint64_t pol_o = l2_policy(FUSED ? (a.l2 & 4 ? 2 : 0) : (a.l2 & 2 ? 1 : 0));
   const uint32_t sA0 = smem_addr(sA);
   for (int i = tid; i < kTileRows * (LDA / 16); i += 128) {
@@ -2856,7 +2872,7 @@ __global__ void __launch_bounds__(128) k_moe_down_g_at(MoePArgs a, void* __restr
   const int e = te.x, base = te.y, rows = te.z;
   const int mt = (rows + 15) / 16;
   const uint64_t pol_w = l2_policy((a.l2 & 2) && te.w <= kTileRows);
-  const uint64_t pol_h = l2_policy(a.l2 & 4 ? 2 : 0);
+  const uint64_t pol_h = l2_policy(w2_priority(a, base, rows));
   if (tid < rows) sTok[tid] = a.perm_tok[base + tid];
   const uint32_t sA0 = smem_addr(sA);
   for (int i = tid; i < kTileRows * (LDA / 16); i += 128) {
@@ -3537,6 +3553,9 @@ k_moe_down_reg_fp4_bf16(MoePArgs a, __nv_bfloat16* __restrict__ y_strip, int str
   const int cb = a.cb0 + b;
   const uint64_t pol_ef = l2_policy(1);
 
+#if DSGB10_TRIAL_E3
+  const uint64_t pol_h = l2_policy(w2_reuse::priority(a.hot_rows, base, c, 0));
+#endif
   constexpr int offA1 = 32 * kInterP4;
   constexpr int offS0 = 2 * 32 * kInterP4;
   constexpr int offS1 = offS0 + 32 * kKB2P;
@@ -3553,8 +3572,13 @@ k_moe_down_reg_fp4_bf16(MoePArgs a, __nv_bfloat16* __restrict__ y_strip, int str
     for (int i = tid; i < 32 * kKB2P; i += 256) {
       const int r = i / kKB2P, blk = i % kKB2P;
       const int swz_blk = blk ^ ((r >> 2) & 1);
-      cp_async16<false>(dstA + r * kInterP4 + 16 * swz_blk,
-                        a.hq + (size_t)(base + rstart + (r < nr ? r : 0)) * kInterP4 + 16 * blk, r < nr, 0ULL);
+      const auto dst = dstA + r * kInterP4 + 16 * swz_blk;
+      const auto* src = a.hq + (size_t)(base + rstart + (r < nr ? r : 0)) * kInterP4 + 16 * blk;
+#if DSGB10_TRIAL_E3
+      if (a.hot_rows) cp_async16<true>(dst, src, r < nr, pol_h);
+      else
+#endif
+        cp_async16<false>(dst, src, r < nr, 0ULL);
       dstS[i] = r < nr ? a.hs[(size_t)(base + rstart + r) * kKB2P + blk] : 127;
     }
     if (tid < nr) dstT[tid] = a.perm_tok[base + rstart + tid];
@@ -4290,9 +4314,16 @@ size_t moe_prefill_workspace_bytes(int M, int E) { return carve(nullptr, M, E).b
 __nv_bfloat16* moe_prefill_shout(void* ws, int M, int E) { return carve(ws, M, E).shout; }
 
 bool moe_prefill_fuses(int M) {
-  const size_t P = (size_t)M * kTopK;
-  return g_tune.down == 0 ? P * (256 + kInterP) <= (12u << 20) : g_tune.down == 2;
+  return combine_fused(M, kTopK, kInterP, g_tune.down);
 }
+int moe_prefill_down_mode() { return g_tune.down; }
+#if DSGB10_TRIAL_E3
+int moe_prefill_l2() { return g_tune.l2 >= 0 ? g_tune.l2 : 7; }
+bool moe_prefill_register_w2() {
+  static const bool enabled = !std::getenv("DSGB10_PF_DOWN_REG") || std::atoi(std::getenv("DSGB10_PF_DOWN_REG")) != 0;
+  return enabled;
+}
+#endif
 
 void moe_combine_rs(const comm::DevChannel& ch, void* ws, int M, int E, int rq, int col0, int cols,
                     __nv_bfloat16* out, size_t ld_out, cudaStream_t st, int blocks, const __nv_bfloat16* sh_sub,
@@ -4316,7 +4347,11 @@ void quant_mxf4_perm_p(const __nv_bfloat16* x, int M, int K, uint8_t* xq4, uint8
 }
 
 void moe_prefill_down_at(void* ws, int M, int E, const MoeWeights& w, void* y_strip, bool bf16_strip, int col0,
-                         int cols, cudaStream_t st, bool fp4_act) {
+                         int cols, cudaStream_t st, bool fp4_act
+#if DSGB10_TRIAL_E3
+                         , bool w2_reuse
+#endif
+                         ) {
   if (col0 % 128 || cols % 128 || cols < 128 || col0 + cols > kDimP || cols > 1280)
     die("moe_prefill_down_at: columns %d +%d", col0, cols);
   const MoePWs b = carve(ws, M, E);
@@ -4326,10 +4361,21 @@ void moe_prefill_down_at(void* ws, int M, int E, const MoeWeights& w, void* y_st
   MoePArgs a{nullptr, nullptr, nullptr, nullptr, M, E, w, b.cnt, b.off, b.cursor, b.ntiles, b.tiles, b.perm_tok,
              b.perm_w, b.pos_of, b.hq, b.hs, b.dout, b.shout, nullptr, b.done, cb0, ncb, l2, ncb, 0};
   const bool h = l2 != 0, cs2 = w.c2.code != nullptr;
+#if DSGB10_TRIAL_E3
+  if (w2_reuse) {
+    if (moe_prefill_fuses(M) || l2 != 7 || fp4_act != bf16_strip) die("E3: unsupported strip policy");
+    a.hot_rows = dsk::w2_reuse::hot_rows(M, fp4_act);
+  }
+#endif
   using K = void (*)(MoePArgs, void*, int);
   if (fp4_act) {
     if (bf16_strip) {
+#if DSGB10_TRIAL_E3
+      const bool use_reg = moe_prefill_register_w2();
+      if (w2_reuse && (!use_reg || M < 1024)) die("F3 requires register W2");
+#else
       static const bool use_reg = !std::getenv("DSGB10_PF_DOWN_REG") || std::atoi(std::getenv("DSGB10_PF_DOWN_REG")) != 0;
+#endif
       if (use_reg && M >= 1024) {
         const int maxt256 = E + P / 256 + 1;
         a.ntiles = b.ntiles256;
@@ -4545,6 +4591,12 @@ void moe_prefill_sliced(const uint8_t* xq, const uint8_t* xs, int M, const int* 
   }
   if (fork) CUDA_CHECK(cudaStreamWaitEvent(st, ev[1], 0));
   if (cfg.phases & 8) {  // with the combine fused, after the shared expert (above)
+#if DSGB10_TRIAL_E3
+    if (cfg.w2_reuse) {
+      if (fused || cfg.fp4_act || tr != 64 || l2 != 7) die("E3: unsupported ordered W2 policy");
+      a.hot_rows = w2_reuse::hot_rows(M, false);
+    }
+#endif
     if (G > 0)
       launch_down_g(a, G, maxt, fused, h, st);
     else if (fused) {

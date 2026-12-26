@@ -1,4 +1,4 @@
-"""Offline E1/E2 parity and Q1 retention gate. Never contacts a model or a service."""
+"""Offline E1/E2/E3/F3 parity and Q1 retention gate. Never contacts a model or a service."""
 
 import argparse
 import json
@@ -9,10 +9,15 @@ from pathlib import Path
 LOCK = json.loads(
     (Path(__file__).resolve().parents[1] / "sources.lock.json").read_text()
 )["flash_1214"]
-EXACT_ARMS = ("E1", "E2")
+EXACT_ARMS = ("E1", "E2", "E3")
+PARITY_ARMS = (*EXACT_ARMS, "F3")
+# Quality strata, not a dispatch rule. Short forced-separate probes must not
+# inflate the long-context retention denominator.
+LONG_MIN_TOKENS = 2521
 FAMILIES = {"mmlu", "gpqa", "code", "tools", "needle"}
 TRACE = re.compile(
-    r"moe-trial rank=([0-3]) rows=([1-9][0-9]*) layer=([0-9]+) path=(base|E1|E2|Q1)"
+    r"moe-trial rank=([0-3]) rows=([1-9][0-9]*) layer=([0-9]+) path=(base|E1|E2|E3|F3|Q1)"
+    r"(?: down=([012]) fused=([01]))?"
 )
 
 
@@ -72,46 +77,77 @@ def report(rows):
     }
 
 
-def check_trace(lines, tokens, arm, mask):
-    # Serial, cold single requests only. Verify layer and chunk coverage independently
-    # on each rank: total prompt length does not tell us the actual kernel shape.
+def check_trace(lines, tokens, arm, mask, *, dispatch=None, legacy=False):
+    # Historical in-process reports only. CLI qualification always requires a
+    # frozen plan AND the effective tuning recorded by all ranks, every layer.
+    if legacy:
+        require(dispatch is None and arm in ("E1", "E2", "Q1"), "invalid legacy trace")
+        down = 0
+    else:
+        require(
+            isinstance(dispatch, dict) and set(dispatch) == {"down", "chunks"},
+            "missing or malformed dispatch plan",
+        )
+        down, chunks = dispatch["down"], dispatch["chunks"]
+        require(type(down) is int and down in (0, 1, 2), "invalid combine mode")
+        require(
+            isinstance(chunks, list)
+            and chunks
+            and all(type(n) is int and n > 0 for n in chunks)
+            and sum(chunks) == tokens,
+            "invalid planned chunk sizes",
+        )
     ranks = [[] for _ in range(4)]
+    require(isinstance(lines, list), "missing trace")
     for line in lines:
         match = TRACE.fullmatch(line)
         require(match, "malformed dispatch")
-        rank, m, layer, path = match.groups()
-        ranks[int(rank)].append((int(m), int(layer), path))
+        rank, m, layer, path, mode, fused = match.groups()
+        require((mode is None) == legacy, "missing or mixed runtime tuning")
+        if not legacy:
+            require(int(mode) == down, "unexpected combine mode")
+        ranks[int(rank)].append((int(m), int(layer), path, fused))
     rows = ranks[0]
     require(
         rows and len(rows) % 20 == 0 and all(r == rows for r in ranks),
         "rank mismatch or partial trace",
     )
-    consumed = 0
+    sizes = [row[0] for row in rows[::20]]
+    require(
+        sum(sizes) == tokens and (legacy or sizes == chunks), "unmatched chunk sequence"
+    )
     active = 0
-    for start in range(0, len(rows), 20):
-        size = rows[start][0]
-        consumed += size
+    for i, size in enumerate(sizes):
+        # Independently cross-check the actual runtime decision. down_m affects
+        # grouped W2 only. A forced separate/fused policy overrides auto size.
+        expected_fused = down == 2 or (down == 0 and size * 6 * (256 + 576) <= 12 << 20)
         for layer in range(20):
-            eligible = size > 2520 and (arm in EXACT_ARMS or (mask >> layer) & 1)
-            expected = arm if eligible else "base"
+            m, l, path, flag = rows[20 * i + layer]
+            fused = expected_fused if legacy else bool(int(flag))
             require(
-                rows[start + layer] == (size, layer, expected),
-                "inconsistent encoder dispatch",
+                (m, l, fused) == (size, layer, expected_fused),
+                "inconsistent chunk, layer or fusion",
+            )
+            eligible = not fused and (arm in PARITY_ARMS or (mask >> layer) & 1)
+            if arm == "F3" and size < 1024:
+                eligible = False  # no register W2 for this shape
+            require(
+                path == (arm if eligible else "base"), "inconsistent encoder dispatch"
             )
             active += int(eligible)
-    require(
-        consumed == tokens and bool(active) == (tokens > 2520),
-        "missing long path or incorrect row total",
-    )
+    return active
 
 
 def digest(value):
     return isinstance(value, str) and re.fullmatch("[a-f0-9]{64}", value) is not None
 
 
-def evaluate(plan, ref, cand, arm, mask=0):
+def evaluate(plan, ref, cand, arm, mask=0, *, require_runtime=False):
     require(
-        (arm in EXACT_ARMS and mask == 0) or (arm == "Q1" and 0 < mask < 1 << 20),
+        type(mask) is int
+        and (
+            (arm in PARITY_ARMS and mask == 0) or (arm == "Q1" and 0 < mask < 1 << 20)
+        ),
         "invalid arm or mask",
     )
     p, a, b = map(index, (plan, ref, cand))
@@ -124,6 +160,16 @@ def evaluate(plan, ref, cand, arm, mask=0):
             require(
                 len({x[field] for x in side.values()}) == 1, "mixed builds or profiles"
             )
+    legacy = not require_runtime and not any("dispatch" in x for x in plan)
+    if not legacy:
+        require(
+            all(isinstance(x.get("dispatch"), dict) for x in plan),
+            "missing dispatch plan",
+        )
+        require(
+            len({x["dispatch"]["down"] for x in plan}) == 1, "mixed combine policies"
+        )
+    active_layers = 0
     by_family = {f: [] for f in sorted(FAMILIES)}
     controls = []
     changes = []
@@ -164,12 +210,14 @@ def evaluate(plan, ref, cand, arm, mask=0):
         require(
             x["build_sha256"] != y["build_sha256"]
             and y["mode"] == arm
+            and type(y["mask"]) is int
             and y["mask"] == mask,
             "candidate identity",
         )
-        if arm in EXACT_ARMS:
+        if arm in PARITY_ARMS:
             require(
-                x["mode"] == "exact" and x["config_sha256"] == y["config_sha256"],
+                x["mode"] == ("fast" if arm == "F3" else "exact")
+                and x["config_sha256"] == y["config_sha256"],
                 f"unmatched {arm} runtime",
             )
             if x["output_sha256"] != y["output_sha256"] or x["passed"] != y["passed"]:
@@ -179,8 +227,18 @@ def evaluate(plan, ref, cand, arm, mask=0):
                 x["mode"] == ("official" if task["glp"] == "off" else "matched-native"),
                 "wrong reference",
             )
-        check_trace(y["trace"], task["input_tokens"], arm, mask)
-        group = by_family[task["family"]] if task["input_tokens"] > 2520 else controls
+        active = check_trace(
+            y["trace"],
+            task["input_tokens"],
+            arm,
+            mask,
+            dispatch=task.get("dispatch"),
+            legacy=legacy,
+        )
+        long_input = task["input_tokens"] >= LONG_MIN_TOKENS
+        require(not long_input or active > 0, "no candidate path on long input")
+        active_layers += active
+        group = by_family[task["family"]] if long_input else controls
         group.append((x["passed"], y["passed"]))
     results = {f: report(rr) for f, rr in by_family.items()}
     require(
@@ -192,16 +250,18 @@ def evaluate(plan, ref, cand, arm, mask=0):
         "reference": next(iter(a.values()))["mode"],
         "arm": arm,
         "mask": mask,
+        "runtime_verified": not legacy,
+        "active_chunk_layers_per_rank": active_layers,
         "controls": report(controls),
         "long_by_family": results,
         "long_only": pooled,
-        "parity_failures": changes if arm in EXACT_ARMS else None,
+        "parity_failures": changes if arm in PARITY_ARMS else None,
     }
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("arm", choices=("E1", "E2", "Q1"))
+    parser.add_argument("arm", choices=(*PARITY_ARMS, "Q1"))
     for name in ("plan", "reference", "candidate"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--mask", type=lambda s: int(s, 0), default=0)
@@ -212,12 +272,12 @@ def main():
             [json.loads(s) for s in path.read_text().splitlines()]
             for path in (opts.plan, opts.reference, opts.candidate)
         ]
-        result = evaluate(*data, opts.arm, opts.mask)
+        result = evaluate(*data, opts.arm, opts.mask, require_runtime=True)
     except (OSError, KeyError, TypeError, ValueError) as e:
         parser.error(str(e))
     ok = (
         not result["parity_failures"]
-        if opts.arm in EXACT_ARMS
+        if opts.arm in PARITY_ARMS
         else result["long_only"]["lower95"] >= opts.target / 100
     )
     print(json.dumps(dict(result, gate_passed=ok), indent=2))

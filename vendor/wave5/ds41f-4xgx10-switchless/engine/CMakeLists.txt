@@ -24,6 +24,14 @@ set(CMAKE_CUDA_FLAGS_RELEASE "-O3")
 
 include_directories(${CMAKE_CURRENT_SOURCE_DIR})
 
+option(DSGB10_TRIAL_E3 "Bound W2 activation cache hints (Exact and Fast trials only)" OFF)
+if(DSGB10_TRIAL_E3)
+  if(DSGB10_TRIAL_E1 OR DSGB10_TRIAL_E2 OR DSGB10_TRIAL_Q1_MASK)
+    message(FATAL_ERROR "E3 requires E1, E2 and Q1 disabled")
+  endif()
+  add_compile_definitions(DSGB10_TRIAL_E3=1)
+endif()
+
 option(DSGB10_TRIAL_E2 "Share native prefill W1/W3 activation gathers across 192 columns" OFF)
 if(DSGB10_TRIAL_E2)
   if(DSGB10_TRIAL_E1 OR DSGB10_TRIAL_Q1_MASK)
