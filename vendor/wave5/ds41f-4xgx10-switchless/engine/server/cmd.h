@@ -84,7 +84,7 @@ enum : int32_t {
   kCmdJumpForward = 24,   // Wave 5 Phase H: broadcast validated fe::kJumpForward span (tokens[0..n-1]) to all ranks
   kCmdTokenMask = 25,     // Wave 5 Track N: broadcast 4040-word vocab grammar bitset (0x06) to all TP ranks
 };
-enum : uint32_t { kPfSample = 1, kPfCed = 2 };  // kPfCed: a CED chunk (Model::prefill's ced, docs/ced.md)
+enum : uint32_t { kPfSample = 1, kPfCed = 2, kPfConeStart = 4 };  // kPfCed: a CED chunk (Model::prefill's ced, docs/ced.md)
 struct Cmd {
   int32_t op = kCmdStop;
   int32_t rows = 0, pos0 = 0;  // kCmdStep, kCmdRows, kCmdPrefill: the rows; kCmdDecode: the first position

@@ -26,6 +26,7 @@
 // [P - 128, P) as a chunk of 128 rows whose window starts at P - 128 (ced_replay), and the head reads it.
 #include "model/prefill.h"
 #include "model/moe_trial.h"
+#include "model/decoder_cone.h"
 
 namespace dsk {
 void moe_prefill_sliced(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, int E,
@@ -1566,7 +1567,7 @@ void Model::Impl::ced_replay(int P, const std::vector<std::pair<int, uint8_t*>>&
 // ---- a chunk ---------------------------------------------------------------------------------------
 
 uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snap_pos,
-                              bool ced) {
+                              bool ced, bool cone_start) {
   NVTX_RANGE("chunk a=%d M=%d%s%s", a, M, ced ? " ced" : "", sp ? " sample" : "");
   if (!bound) die("model: prefill before bind");
   dsk::l2pf_tune_poll();  // DSGB10_L2PF=@FILE
@@ -1575,6 +1576,18 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
   if (M < 1 || M > p.cap || a < 0 || a + M > slot_ctx_[cur_slot]) die("model: bad prefill [%d, +%d) in slot %d", a, M, cur_slot);
   if ((int)hist.size() < a + M) die("model: prefill [%d, %d) with %zu tokens", a, a + M, hist.size());
   if (opt.first_layer != 0 || opt.n_layers != kLayers) die("model: prefill runs the whole model");
+#ifdef DSGB10_TRIAL_CONE
+  static_assert(cone::window == attn::kWindow && kSnapRows == cone::window);
+  if (ced && (sp || M != cone::chunk || !snap_pos.empty() || spec || loop_depth >= 2))
+    die("cone trial: invalid encoder-only prefix");
+  if (cone_start && (ced || a <= 0 || a % cone::chunk || p.ced_end != a || M < cone::extent || spec || loop_depth >= 2))
+    die("cone trial: invalid decoder restart");
+  if (!ced && a > 0 && p.ced_end == a && !cone_start) die("cone trial: missing decoder restart");
+  for (int s : snap_pos)
+    if (cone_start && !cone::snapshot_ok(a, s)) die("cone trial: snapshot outside valid decoder suffix");
+#else
+  if (cone_start) die("decoder restart requires a cone trial build");
+#endif
   if (ced && sp && a + M < p.ced_replay_n())
     die("model: CED prefill ending at %d (the replay needs %d positions)", a + M, p.ced_replay_n());
   drain();  // the decode buffers and the Engram sets are free; earlier steps' state is in place
@@ -1669,11 +1682,15 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
       if (spec) spec_prefill_hidden(L, a, M, snap_pos);
       if (!ced && L >= 37 && !feat_dir().empty()) feat_hidden(p, L, st);
       static const bool l39_m1_pf = !std::getenv("DSGB10_PF_L39_M1") || std::atoi(std::getenv("DSGB10_PF_L39_M1")) != 0;
+      // At the cut there is no predecessor ring. win_lo also bypasses
+      // attention_p's compressor, so emit this chunk's L20 pool exactly once.
+      if (cone_start && L == cone::first) ced_project(M);
+      const int win_lo = cone_start && L >= cone::first ? a : -1;
       if (l39_m1_pf && !ced && L == kLayers - 1 && !glp_active(L) && sp != nullptr && M > 1 && feat_dir().empty() &&
           !active_loop_lora(L) && !(opt.wave_probe >> L & 1)) {
-        last_layer_m1_p(a, M, snaps);
+        last_layer_m1_p(a, M, snaps, win_lo);
       } else {
-        attention_p(L, a, M, snaps);
+        attention_p(L, a, M, snaps, win_lo);
         if ((opt.wave_probe >> L & 1) && a == opt.wave_probe_at) wave_probe(L, a, M);
         ffn_p(L, M);
       }
@@ -1707,8 +1724,13 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
                 !p.moe_bf16rs && !p.moe_fp4 && !p.dense_fp4 && p.moe_det && !p.fp8_layers &&
                 !p.ced_pyramid && !p.ced_min_skip && loop_depth < 2;
   for (int L = 2; L < kLayers; ++L) native = native && p.idx_topk[L] == kIdxTopk;
+#ifdef DSGB10_TRIAL_CONE
+  std::fprintf(stderr, "native-cone rank=%d start=%d rows=%d prefix=%d reset=%d sample=%d native=%d\n",
+               rank, a, M, int(ced), int(cone_start), int(sp != nullptr), int(native && !spec));
+#else
   std::fprintf(stderr, "native-replay rank=%d start=%d rows=%d ced=%d sample=%d replay=%d native=%d\n",
                rank, a, M, int(ced), int(sp != nullptr), ced && sp ? p.ced_replay_n() : 0, int(native));
+#endif
 #endif
   const int Mh = ced ? ced_final_rows(p.ced_pyramid) : M;  // the rows of the pass the head reads
   uint64_t n = ~0ull;
@@ -2360,8 +2382,9 @@ void Model::prefill_lookup(int a, int M) {
   d_->prefill_engram(a, M, 1 - p.e_last);
 }
 
-uint64_t Model::prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced) {
-  return d_->prefill(a, M, sp, handle, snaps, ced);
+uint64_t Model::prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced,
+                        bool cone_start) {
+  return d_->prefill(a, M, sp, handle, snaps, ced, cone_start);
 }
 
 int Model::prefill_cap() const { return d_->pf ? d_->pf->cap : d_->opt.prefill_rows; }

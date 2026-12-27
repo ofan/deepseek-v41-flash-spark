@@ -203,3 +203,66 @@ plan. Review contamination and independence separately: normalized-stem checks
 cannot establish training non-exposure or rule out paraphrases. Do not replace
 misses, pool GLP arms, or count generated template variants as independent
 without justification. This step neither runs nor relaxes the A/R/A gate.
+
+### Cold decoder dependency-cone trial (v2)
+
+This is a separate **regression** experiment, not a change to the flat-128
+protocol or a serving preset. Flat replay keeps the global pool but discards
+local history at every decoder layer. A 128-row window at one layer does not
+bound 20 layers of dependencies. Even identical grades do not imply identical
+reasoning, tool tokens or final token sequences.
+
+For an isolated `DSGB10_TRIAL_CONE=ON` build, `--exact` still computes all
+layers. Without `--exact`, take the last sampled prefill boundary `P` (the
+text checkpoint before its short tail, or the full image span prompt). Keep
+`1 + 20 * 127 = 2541` or more decoder rows. Round the start **down** to a
+multiple of 8192 so suffix chunk shapes remain those of full forward. A zero
+start means full forward, independent of task, GLP and thinking mode. At
+65,536 text tokens, P=65,534 and the decoder processes 8,190 prefill rows
+plus the two ordinary step rows, not just the last 128.
+
+The prefix still computes the encoder and L20 global compressor at every
+position. L24/28/32/36 select from that same pool. The first suffix chunk
+projects L20 once, then starts the decoder's **local** windows empty; later
+chunks use ordinary ring continuation. The extent also covers the L39
+snapshot's input rows (`19 * 127 + 128`). No snapshots near the cut are
+exposed. Both trial arms disable reuse and packed prefill; never use this
+binary to serve traffic. This argument covers dependencies, **not** floating
+point identity, top-k ties or device state. Changing speculative, looping,
+cache, chunking or model policies requires a separate validation.
+
+1. Under `umask 077`, run `python3 scripts/prepare_cone_pool.py OLD_DIR
+   PARENT_POOL_FILE_SHA256 NEW_DIR` in private ignored storage. The source
+   directory contains `pool.json`, `keys.jsonl` and `requests.jsonl`. This
+   preserves order, grade keys, schemas and thinking-off caps, sets **all**
+   thinking-on `max_tokens` to 16384, and binds the new body and asset hashes
+   to the parent. Re-encode with the pinned frontend and check all prompt IDs
+   and media digests before freezing. This is headroom, not permission to
+   truncate, splice, force a final answer or retry selectively.
+2. Build a single traced rank with `-DDSGB10_TRIAL_CONE=ON
+   -DDSGB10_TRIAL_REPLAY_TRACE=ON` and all other trials off. Use the native
+   profile above with `--mode serve --no-spec --no-graphs --disk-gib 0
+   --keep-gib 0 --max-ctx 1048576 --prefill-rows 8192 --small-rows 8` and frontend
+   `--thinking-reserve 0` with a sufficient `--max-tokens` cap. Record
+   `trial: native-cone-v2`, normalized `rank_args` (without `--exact`) and
+   `front_args` in the effective profile. Add the new pool file digest as
+   `pool_sha256` to each new plan. Do not recycle v1 build or profile pins.
+3. In an authorized isolated window collect fresh, serial, zero-cache
+   `exact`, `cone`, `exact` legs per GLP arm. Follow the native receipt
+   contract above, adding observed `request_sha256` from the submitted body
+   to each row and collecting raw `native-cone` lines for all four ranks.
+   Check transition edges separately: 2540/2541/2542 rows after a chunk,
+   a second suffix chunk with a tiny remainder, and a long-input continuation.
+   Compare checkpoint logits and ring state before considering warm reuse.
+4. `python3 scripts/native_cone_gate.py NEW_DIR/pool.json PLAN [A C A2]`
+   validates the plan alone or scores all three legs. Incomplete runs,
+   `finish=length`, noncold rows and missing or misplaced resets are invalid
+   (exit 2). A complete regression can still fail (exit 1): the original
+   grade, output, probe, functional and pooled retention requirements stand.
+   Report `cut_active_only` separately: full-forward fallbacks do **not**
+   provide evidence for skipped work. `regression_passed` is the pooled
+   check only. Exit 0 (`gate_passed`) additionally requires the same lower
+   confidence bound on cut-active held-out items alone (at least 299 reference
+   successes with no losses at 99%). Previously inspected items are not a
+   fresh held-out sample. Never infer a retention guarantee from this screen.
+   Only time a separate untraced build after correctness checks.

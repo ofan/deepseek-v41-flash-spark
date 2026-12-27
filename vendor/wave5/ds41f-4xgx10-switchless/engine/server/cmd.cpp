@@ -186,7 +186,8 @@ uint64_t run_prefill(model::Model& m, const Cmd& c) {
   LoopScope _ls(m, c.flags);
   const std::vector<int> snaps(c.snaps, c.snaps + c.n_snaps);
   const uint64_t n =
-      m.prefill(c.pos0, c.rows, (c.flags & kPfSample) ? &c.sp : nullptr, c.handle, snaps, (c.flags & kPfCed) != 0);
+      m.prefill(c.pos0, c.rows, (c.flags & kPfSample) ? &c.sp : nullptr, c.handle, snaps, (c.flags & kPfCed) != 0,
+                (c.flags & kPfConeStart) != 0);
   if (c.next > 0) m.prefill_lookup(c.pos0 + c.rows, c.next);
   return n;
 }

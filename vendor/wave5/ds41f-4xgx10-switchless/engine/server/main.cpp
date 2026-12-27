@@ -513,6 +513,11 @@ Args parse(int argc, char** argv) {
   if (a.slots < 1 || a.slots > model::kMaxSlots || a.slot < 0 || a.slot >= a.slots)
     die("--slots %d --slot %d: 1 to %d slots, a slot below their number", a.slots, a.slot, model::kMaxSlots);
   if (a.mode == "spectf") a.spec = true;
+#ifdef DSGB10_TRIAL_CONE
+  if (a.mode != "serve" || a.spec || a.graphs || a.disk_gib != 0 || a.keep_gib != 0 ||
+      a.prefill_rows != 8192 || a.small_rows != 8)
+    die("cone trial: require serve --no-spec --no-graphs --disk-gib 0 --keep-gib 0 --prefill-rows 8192 --small-rows 8");
+#endif
   if ((!a.tree_probe.empty() || a.tree_sib) && (a.mode != "spectf" || a.tree_probe.empty() || a.tree_sib < 0))
     die("--tree-probe FILE [--tree-sib N]: --mode spectf only");
   if (!a.seq_list.empty() && !(a.mode == "spectf" || (a.mode == "generate" && a.loop && a.big)))
@@ -816,7 +821,12 @@ int main(int argc, char** argv) {
     so.keep_index = disk_dir + "/server" + disk_tag + ".index";
     so.keep_bytes = std::min(m.state_disk_capacity(), (size_t)(a.keep_gib * 1073741824.0));  // none without a file
     so.keep_age_s = a.keep_days * 86400;
+#ifdef DSGB10_TRIAL_CONE
+    so.cone = !a.exact;
+    so.ced = false;  // never run the legacy sampled 128-row replay in this binary
+#else
     so.ced = !a.exact;
+#endif
     so.spec = a.spec;
     so.spec_drafts = a.spec_drafts;
     so.spec_thresh = a.spec_thresh;

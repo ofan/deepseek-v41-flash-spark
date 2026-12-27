@@ -285,7 +285,7 @@ class Model {
   // the barrier. Returns this rank's free device memory afterwards.
   size_t prefill_init(comm::Ring& ring);
   uint64_t prefill(int a, int M, const Sampling* sp = nullptr, int handle = -1, const std::vector<int>& snaps = {},
-                   bool ced = false);
+                   bool ced = false, bool cone_start = false);
   // Wave 7B-1 / 10C: packed multi-session prefill for N cold or warm prompts (pos0[k] + lens[k] <= 16384, sum(lens) <= prefill_cap()).
   // Runs all N prompts in one 40-layer prefill pass (DP=4 NVFP4/MXFP4), samples the N final tokens, and populates
   // each slot's window ring, compressed KV/carry, and (when spec_accept) DSpark KV windows.

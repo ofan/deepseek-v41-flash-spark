@@ -49,6 +49,7 @@
 #include "dspark/dspark.h"
 #include "server/serve.h"
 #include "server/snapshot_policy.h"
+#include "model/decoder_cone.h"
 
 #include <malloc.h>
 #include "server/copy.h"
@@ -1272,6 +1273,10 @@ class Server {
   // The restart point for continuing session s (its state live or stored) after a common prefix of p,
   // for a prompt of n positions.
   Plan choose(const Session& s, bool live, int p, int n) const {
+#ifdef DSGB10_TRIAL_CONE
+    // Neither arm may reuse an incomplete prefix, including after cancellation.
+    return Plan{};
+#endif
     Plan best;
     const model::Model::StateInfo info = m_.state_info(s.h);
     p = live ? p : std::min(p, info.saved);  // a stored session's compressed caches go as far as its pages
@@ -1359,6 +1364,9 @@ class Server {
   // Wave 4A / 10C: batch >= min_n simultaneous short cold or warm-prefix prompts (<= max_tok new tokens,
   // total context <= 16384 for warm) through kCmdBatchPrefill (packed DP=4 prefill) or kCmdBatchTf.
   bool try_batch_start(int max_tok, int min_n) {
+#ifdef DSGB10_TRIAL_CONE
+    return false;  // no packed or teacher-forced bypass
+#endif
     if (reuse_exact() >= 2) return false;
     static constexpr int kBatchWarmMaxCtx = model::kPoolBlocks * 8;  // 16384: L=20 pool holds every block (exact)
     const BatchPrefillOpts& bpo = batch_prefill_opts();
@@ -2119,6 +2127,9 @@ class Server {
     // ---- prefill [q, n): chunks of prefill_rows; a short remainder as one step
     // A text prompt snapshots the last decoder-valid even boundary before tok0.
     const int pe = f.rq.spans.empty() ? prompt_checkpoint(n, q, resume, ced) : -1;
+    const int cone_start = o_.cone && !resume && q == 0 && !(h.flags & fe::kFlagLoop)
+        ? model::cone::start(pe >= 0 ? pe : n) : 0;
+    if (cone_start) S->dec_lo = kNever;  // cancellation must not advertise a valid decoder ring
     int pos = q;
     model::SampleOut first{};
     int first_row = 0;
@@ -2146,7 +2157,7 @@ class Server {
       const int boundary = pe > pos ? pe : n;
       const int R = std::min(o_.prefill_rows, boundary - pos);
       const bool checkpoint = pos + R == pe;
-      const bool chunk_ced = ced && (pe < 0 || pos < pe);
+      const bool chunk_ced = pos < cone_start || (ced && (pe < 0 || pos < pe));
       const bool last = pos + R == n;
       Cmd c{};
       c.slot = s;
@@ -2155,7 +2166,8 @@ class Server {
       c.sp = f.sp;
       c.handle = S->h;
       for (int sn = (pos / o_.snap_every + 1) * o_.snap_every; sn <= pos + R; sn += o_.snap_every)
-        if (sn >= 128 && c.n_snaps < kMaxSnaps && (!o_.snap_thin || keep_snap(sn, n, o_.snap_every)))
+        if (sn >= 128 && model::cone::snapshot_ok(cone_start, sn) && c.n_snaps < kMaxSnaps &&
+            (!o_.snap_thin || keep_snap(sn, n, o_.snap_every)))
           c.snaps[c.n_snaps++] = sn;  // none that the prompt's end would thin at once
       if (want_tail_snap > pos && want_tail_snap <= pos + R && c.n_snaps < kMaxSnaps &&
           std::find(c.snaps, c.snaps + c.n_snaps, want_tail_snap) == c.snaps + c.n_snaps) {
@@ -2190,6 +2202,7 @@ class Server {
       } else {
         c.op = kCmdPrefill;
         c.flags = (last || checkpoint ? kPfSample : 0) | (chunk_ced ? kPfCed : 0) | ((h.flags & fe::kFlagLoop) ? kCmdLoop : 0);
+        if (cone_start && pos == cone_start) c.flags |= kPfConeStart;
         const int next_boundary = pe > pos + R ? pe : n;
         const int rest = next_boundary - pos - R;
         const bool tail_step = checkpoint && n - pe <= o_.small_rows;
@@ -2223,6 +2236,7 @@ class Server {
     if (resume) f.resume_s += t_first - t0;
     else f.t_first = t_first;
     if (ced && !cancelled) S->dec_lo = n - ced_ring_valid_rows();
+    if (cone_start && !cancelled) S->dec_lo = n - model::cone::window;
     auto drain = [&] {
       wd_.started = now_s();
       m_.drain();

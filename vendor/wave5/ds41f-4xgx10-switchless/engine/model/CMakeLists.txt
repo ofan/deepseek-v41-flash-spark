@@ -11,6 +11,14 @@ endif()
 target_compile_definitions(dsmodel PRIVATE DSGB10_TRIAL_E1=$<BOOL:${DSGB10_TRIAL_E1}>
     DSGB10_TRIAL_Q1_MASK=${DSGB10_TRIAL_Q1_MASK}ULL)
 
+option(DSGB10_TRIAL_CONE "Cold serial native decoder dependency-cone trial" OFF)
+if(DSGB10_TRIAL_CONE)
+  if(DSGB10_TRIAL_E1 OR DSGB10_TRIAL_E2 OR DSGB10_TRIAL_E3 OR DSGB10_TRIAL_Q1_MASK)
+    message(FATAL_ERROR "Cone trial requires unmodified native MoE")
+  endif()
+  target_compile_definitions(dsmodel PUBLIC DSGB10_TRIAL_CONE=1)
+endif()
+
 option(DSGB10_TRIAL_REPLAY_TRACE "Emit cold serial native replay qualification receipts" OFF)
 if(DSGB10_TRIAL_REPLAY_TRACE)
   if(DSGB10_TRIAL_E1 OR DSGB10_TRIAL_E2 OR DSGB10_TRIAL_E3 OR DSGB10_TRIAL_Q1_MASK)
