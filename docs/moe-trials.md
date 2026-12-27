@@ -266,3 +266,57 @@ cache, chunking or model policies requires a separate validation.
    successes with no losses at 99%). Previously inspected items are not a
    fresh held-out sample. Never infer a retention guarantee from this screen.
    Only time a separate untraced build after correctness checks.
+
+### Active long-input panel (private, offline)
+
+The original 407-task cone regression has only four cut-active tasks. Append
+**all** 320 MMLU and 80 GPQA Diamond items selected after excluding the prior
+100 MCQs, the reviewed stem list (including the generated tasks), source split
+matches and duplicates. Use the same pinned sources, preparation seed, rights
+and exclusions described above. Do not reuse the prior review as approval for
+the new items. Keep the data, keys, traces and receipts outside version control.
+
+Build the text-only formatting adapter on a development host with cached
+Cargo dependencies. `V2` is the frozen 407-task v2 directory, `SOURCES` the
+original MCQ input directory, `PREVIOUS` the first 50+50 normalization with
+its manifest, `EXCLUSIONS` the prior JSON stem list, `TOKENIZER` the pinned
+1214 tokenizer, and `NEW` a nonexistent private directory. Use a fresh scratch
+copy, never edit vendored source.
+
+```sh
+umask 077
+mkdir -p .tmp/cone-format
+cp -R vendor/wave5/ds41f-4xgx10-switchless/frontend .tmp/cone-format/
+front=.tmp/cone-format/frontend
+mkdir -p "$front/examples"
+cp scripts/cone_encode.rs "$front/examples/"
+cargo build --offline --locked --manifest-path "$front/Cargo.toml" --example cone_encode
+python3 scripts/prepare_cone_active.py "$V2" "$SOURCES" "$PREVIOUS" "$EXCLUSIONS" \
+  "$front/target/debug/examples/cone_encode" "$TOKENIZER" "$NEW"
+```
+
+Each question appears once, **after** an irrelevant ledger with deterministic
+tags. These test interference and cut dispatch, not retrieval from a skipped
+prefix. Each length has 32 MMLU and 8 GPQA items **per thinking mode**:
+10,735 (first active text input), 16,387 (two-row final chunk), 18,926 and
+18,927 (cut moves from 8,192 to 16,384), and 65,536 (cut at 57,344).
+Re-encode and verify formatted IDs, asset hashes and pinned grader locally;
+freeze the printed raw pool digest independently before collection. The logical
+tasks and asset hashes are also pinned in code, apart from compiler-dependent
+encoder metadata. A different selection or tokenizer is a different experiment.
+
+In a separately authorized isolated window collect **807** complete rows per
+leg under the v2 contract, with a trusted collector verifying outputs against
+keys; the gate consumes grades, not raw answers, and cannot authenticate them.
+Use the new pool and fresh profile/build pins. Score each GLP arm separately:
+
+```sh
+python3 scripts/native_active_gate.py "$V2/pool.json" "$NEW/pool.json" \
+  "$FROZEN_POOL_SHA256" PLAN EXACT CONE EXACT_REPEAT
+```
+
+The full unmodified cone gate must pass. Additionally, the new 400 alone
+must retain at least 299 reference-correct answers with zero losses and a
+one-sided 95% lower bound of at least 99%. Do not subset, top up after seeing
+results, count old needles, pool arms, or infer independent retention without
+review of contamination and representativeness. Offline coverage is not parity.

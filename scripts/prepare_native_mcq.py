@@ -136,7 +136,7 @@ def position_map(ranked):
     return positions
 
 
-def select(families, excluded):
+def select(families, excluded, *, quotas=None):
     require(set(families) == {"mmlu", "gpqa"}, "missing source")
     counts = Counter(stem(r["question"]) for rows in families.values() for r in rows)
     selected = {}
@@ -154,8 +154,10 @@ def select(families, excluded):
                 stats["duplicate"] += 1
             else:
                 kept[h] = (index, row)
-        require(len(kept) >= QUOTA, f"insufficient eligible {family} rows")
-        ranked = sorted(kept, key=lambda h: fingerprint([SEED, family, h]))[:QUOTA]
+        quota = QUOTA if quotas is None else quotas[family]
+        require(type(quota) is int and quota > 0, "invalid quota")
+        require(len(kept) >= quota, f"insufficient eligible {family} rows")
+        ranked = sorted(kept, key=lambda h: fingerprint([SEED, family, h]))[:quota]
         positions = position_map(ranked)
         picked = []
         for h in ranked:
