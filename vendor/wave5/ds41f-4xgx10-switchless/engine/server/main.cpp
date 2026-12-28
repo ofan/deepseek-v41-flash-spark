@@ -129,6 +129,7 @@
 #include "dspark/dspark.h"
 #include "engram/engram.h"
 #include "model/model.h"
+#include "server/cone_policy.h"
 #include "server/cmd.h"
 #include "server/golden.h"
 #include "server/serve.h"
@@ -517,6 +518,13 @@ Args parse(int argc, char** argv) {
   if (a.mode != "serve" || a.spec || a.graphs || a.disk_gib != 0 || a.keep_gib != 0 ||
       a.prefill_rows != 8192 || a.small_rows != 8)
     die("cone trial: require serve --no-spec --no-graphs --disk-gib 0 --keep-gib 0 --prefill-rows 8192 --small-rows 8");
+#ifdef DSGB10_TRIAL_CONE_DIFF
+  const srv::cone_policy::Config cone_cfg{a.mode == "serve", a.spec, a.graphs, a.no_engram,
+      a.disk_gib, a.keep_gib, a.prefill_rows, a.small_rows, a.slice,
+      std::getenv("DSGB10_REUSE_EXACT") ? std::atoi(std::getenv("DSGB10_REUSE_EXACT")) : 0};
+  if (!srv::cone_policy::diff_config_ok(cone_cfg))
+    die("cone diff trial: require Engram enabled, --slice 0 and DSGB10_REUSE_EXACT=1");
+#endif
 #endif
   if ((!a.tree_probe.empty() || a.tree_sib) && (a.mode != "spectf" || a.tree_probe.empty() || a.tree_sib < 0))
     die("--tree-probe FILE [--tree-sib N]: --mode spectf only");

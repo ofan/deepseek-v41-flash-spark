@@ -27,6 +27,9 @@
 #include "model/prefill.h"
 #include "model/moe_trial.h"
 #include "model/decoder_cone.h"
+#ifdef DSGB10_TRIAL_CONE_DIFF
+#include "model/cone_diff.h"
+#endif
 
 namespace dsk {
 void moe_prefill_sliced(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, int E,
@@ -1612,6 +1615,18 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
   CUDA_CHECK(cudaEventRecord(ev_pf[0], st));
   std::memcpy(p.tok_h, hist.data() + a, (size_t)M * 4);
   p.a_cur = a;
+#ifdef DSGB10_TRIAL_CONE_DIFF
+  const cone::Diff diff{rank, a, M, st};
+  if (a == 0) {
+    const bool steer = glp_active(1);
+    for (int L = 0; L < kLayers; ++L)
+      if (glp_active(L) != (steer && L >= 1)) die("cone diff: unsupported GLP layers");
+    if (steer && glp.alpha != 0.75f) die("cone diff: unsupported GLP strength");
+    std::fprintf(stderr, "cone-arm-v1 rank=%d glp=%s image=%d\n", rank, steer ? "0.75" : "off", int(!img_span.empty()));
+    if (steer) diff.device("directions", -1, glp_dir, (size_t)kLayers * kDim * sizeof(float));
+  }
+  diff.host("ids", -1, p.tok_h, (size_t)M * sizeof(int32_t));
+#endif
   if (!img_span.empty())  // vision: the spans' ids are -1 in the history (Engram); embed a real id, then the rows
     for (int i = 0; i < M; ++i)
       if (p.tok_h[i] < 0) p.tok_h[i] = 129264;
@@ -1686,14 +1701,35 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
       // attention_p's compressor, so emit this chunk's L20 pool exactly once.
       if (cone_start && L == cone::first) ced_project(M);
       const int win_lo = cone_start && L >= cone::first ? a : -1;
-      if (l39_m1_pf && !ced && L == kLayers - 1 && !glp_active(L) && sp != nullptr && M > 1 && feat_dir().empty() &&
-          !active_loop_lora(L) && !(opt.wave_probe >> L & 1)) {
+      const bool last_m1 = l39_m1_pf && !ced && L == kLayers - 1 && !glp_active(L) && sp != nullptr && M > 1 &&
+                           feat_dir().empty() && !active_loop_lora(L) && !(opt.wave_probe >> L & 1);
+      if (last_m1) {
         last_layer_m1_p(a, M, snaps, win_lo);
       } else {
         attention_p(L, a, M, snaps, win_lo);
         if ((opt.wave_probe >> L & 1) && a == opt.wave_probe_at) wave_probe(L, a, M);
         ffn_p(L, M);
       }
+#ifdef DSGB10_TRIAL_CONE_DIFF
+      // Only the sampled row is guaranteed clean for every depth at H=2541.
+      // The L39 shortcut uses a two-row router stride and a different owner.
+      if (sp && L >= cone::first && a + M >= cone::window) {
+        const int owner = (M - 1) / p.rq;
+        const int route = last_m1 ? 2 * owner : M - 1;
+        if (idx_src(L)) {
+          if (effective_idx_topk(L, p.idx_topk[L], a + M, p.idx_topk_min_seq) != kIdxTopk)
+            die("cone diff: unsupported index schedule");
+          diff.device("index", L, p.topk[idx_slot(L)] + (size_t)(M - 1) * kIdxTopk, kIdxTopk * sizeof(int));
+        }
+        diff.device("experts", L, p.ridx + (size_t)route * kTopK, kTopK * sizeof(int));
+        diff.device("weights", L, p.rwts + (size_t)route * kTopK, kTopK * sizeof(float));
+        if (rank == owner) {
+          const int width = L == kLayers - 1 ? kDim : kHcDim;
+          const auto row = (L == kLayers - 1 ? p.yraw : p.x) + (size_t)(M - 1 - p.r0) * width;
+          diff.device("hidden", L, row, width * sizeof(bf16));
+        }
+      }
+#endif
     }
   }
   p.e_pos0[set] = -1;  // used
@@ -1732,6 +1768,21 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
                rank, a, M, int(ced), int(sp != nullptr), ced && sp ? p.ced_replay_n() : 0, int(native));
 #endif
 #endif
+#ifdef DSGB10_TRIAL_CONE_DIFF
+  if (!native || spec || pf_ag_slices(q_rows(cone::chunk)) != 1) die("cone diff: non-native profile");
+  // At ratio one each chunk emits exactly [a,a+M); no uninitialized padding.
+  const KvSrc& pool = kvs[kv_slot(cone::first)];
+  diff.device("pool", 20, pool.ckv + (size_t)a * 256, (size_t)M * 256);
+  diff.device("pool_sc", 20, pool.csc + (size_t)a * 32, (size_t)M * 32);
+  diff.device("keys", 20, pool.ik + (size_t)a * 64, (size_t)M * 64);
+  diff.device("keys_sc", 20, pool.iksc + (size_t)a * 4, (size_t)M * 4);
+  if (sp && a + M >= cone::window) {
+    for (int L = 0; L < kLayers; ++L) {
+      diff.ring("ring", L, ring_kv[L], kHead);
+      diff.ring("ring_sc", L, ring_sc[L], kHead / 32);
+    }
+  }
+#endif
   const int Mh = ced ? ced_final_rows(p.ced_pyramid) : M;  // the rows of the pass the head reads
   uint64_t n = ~0ull;
   if (sp) {  // the last row through the head and the sampling, as a step of one row
@@ -1746,6 +1797,9 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
     ops::step_in(in_h, in_ctr, fb, in_d, st);
     if (head_coded) dsk::gemv_bf16x_norm(last, norm_w, kNormEps, 1, head, kVocabPart, kDim, logits, nullptr, chead, st);
     else dsk::gemv_bf16_norm(last, norm_w, kNormEps, 1, head, kVocabPart, kDim, logits, nullptr, chead, st);
+#ifdef DSGB10_TRIAL_CONE_DIFF
+    diff.device("logits", kLayers, logits, kVocabPart * sizeof(float));
+#endif
     ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, nullptr, kDecodeRows, dsml_state);
     n_steps = n + 1;
   }

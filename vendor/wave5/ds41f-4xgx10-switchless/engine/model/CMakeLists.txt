@@ -133,3 +133,12 @@ add_executable(glp_test tests/glp_test.cpp glp.cpp)
 target_include_directories(glp_test PRIVATE ${CMAKE_SOURCE_DIR})
 add_executable(glp_math_test tests/glp_math_test.cpp glp.cpp)
 target_include_directories(glp_math_test PRIVATE ${CMAKE_SOURCE_DIR})
+
+# No production or speed build may accidentally enable synchronous state reads.
+option(DSGB10_TRIAL_CONE_DIFF "Cold serial cone state fingerprints (never for timing)" OFF)
+if(DSGB10_TRIAL_CONE_DIFF)
+  if(NOT DSGB10_TRIAL_CONE OR NOT DSGB10_TRIAL_REPLAY_TRACE)
+    message(FATAL_ERROR "Cone differential requires both CONE and REPLAY_TRACE")
+  endif()
+  target_compile_definitions(dsmodel PUBLIC DSGB10_TRIAL_CONE_DIFF=1)
+endif()

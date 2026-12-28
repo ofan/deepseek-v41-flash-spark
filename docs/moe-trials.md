@@ -320,3 +320,81 @@ must retain at least 299 reference-correct answers with zero losses and a
 one-sided 95% lower bound of at least 99%. Do not subset, top up after seeing
 results, count old needles, pool arms, or infer independent retention without
 review of contamination and representativeness. Offline coverage is not parity.
+
+### Cold cone qualification tools (offline and isolated only)
+
+The following checks address different claims. None enables serving. Do not use
+private benchmark questions to debug tracing. Keep input, logs, hashes, plans
+and receipts private and outside tracked paths. Never time the differential build.
+
+1. **Reachability (no GPU).** With C++17 and Z3 development headers/library,
+   run `scripts/check_cone_math.sh`. This checks the aligned cut, all symbolic
+   predecessor paths through 20 layers, the observable 128 of 256 physical ring
+   slots and the actual compiled checkpoint/planner bounds. The proof assumes
+   an identical encoder/global pool and row-local operations except for the
+   128-wide attention edge. It does not establish those implementation contracts,
+   GPU scheduling, rounding or numerical equivalence.
+2. **Diagnostic build (separate isolated GPU window).** Build `dsgb10_rank`
+   with `-DDSGB10_TRIAL_CONE=ON -DDSGB10_TRIAL_REPLAY_TRACE=ON
+   -DDSGB10_TRIAL_CONE_DIFF=ON`. Use the native profile above on all four ranks,
+   Engram enabled, `--slice 0`, `DSGB10_REUSE_EXACT=1` and
+   `DSGB10_PF_AG_SLICES=1`. The first variable preserves checkpoint and small
+   remainder dispatch; `choose()` still disables actual reuse. The DIFF guard
+   refuses concurrent starts, loop and prediction requests. Configuring 16
+   slots does not qualify concurrent use. Keep the listener isolated and submit
+   one request at a time. The ordinary trial exclusions (graphs, speculation,
+   disk/keep tiers, packed prefill) still apply.
+3. **Active probe comparison.** Freeze an identical greedy request and effective
+   profile, including weights, frontend, image input if any, and build hash.
+   For each GLP setting separately collect fresh exact/cone/exact legs, only
+   toggling `--exact`. Include active text at 10735, 16387 (two-row suffix
+   remainder), 18926, 18927 and 65536 tokens, a vision span at 10733, and a
+   long continuation. Use the ordinary dispatch check for inactive controls
+   such as text 10734; they cannot qualify skipped work. For each active probe:
+
+   ```sh
+   python3 scripts/cone_diff.py EXACT.json CONE.json REPEAT.json
+   ```
+
+   Each private JSON object contains `mode` (`exact` or `cone`), `family`
+   (`text` or `vision`), `glp` (`off` or `0.75`), `input_tokens`, four fresh
+   `invocation_ids` in rank order, `build_sha256`, `config_sha256` (effective
+   profile excluding the exact toggle), `request_sha256`, `prompt_sha256`,
+   `cached_tokens` (0), `status` (`complete`), `finish`, `completion_tokens`,
+   `output_sha256` (ordered generated token IDs) and `trace`. Capture all raw
+   `native-cone`, `cone-arm-v1` and `cone-diff-v1` records for this request as
+   strings without logging prefixes; preserve rank-local order. Do not mix
+   requests. The collector is trusted for request association, hashes and
+   invocation identity. In particular, the GLP direction tensor digest is not
+   the vector file digest. The comparator rejects missing ranks, duplicate
+   observations, fallback cuts, non-native dispatch and unmatched inputs.
+
+   The diagnostic hashes every newly emitted L20 compressed row and key,
+   including scales. At the sampled prefill checkpoint it observes the last
+   valid 128 KV inputs per layer, the final row's decoder index selections,
+   expert routes and weights, owner residuals (collapsed row at L39), and all
+   four unsampled vocabulary-logit shards. A text prompt's last one or two
+   ordinary step rows are **after** this checkpoint; verify final token IDs
+   separately as included above. No per-step logit or snapshot restore proof is
+   implied. Exit 0 means matching observations, 1 a divergence (exact repeat
+   checked first), 2 invalid evidence. `first` is comparison order, not a
+   causal diagnosis. Stop at any mismatch. Synchronization can hide races;
+   repeat functional checks without the differential instrumentation.
+4. **Held-out retention (offline scoring).** Resolve any failed reference
+   controls before spending the private panel. Use the ordinary trace build
+   without DIFF for the locked full panel. With the same frozen pool and build
+   in both arms, use the collector's `profile.vector` (null or the pinned
+   `optional_glp39_sha256`). The arm names here are `off` and `0.75:1-39`.
+
+   ```sh
+   python3 scripts/cone_retention.py PARENT_POOL POOL "$FROZEN_POOL_SHA256" \
+     OFF_PLAN OFF_EXACT OFF_CONE OFF_REPEAT ON_PLAN ON_EXACT ON_CONE ON_REPEAT
+   ```
+
+   The wrapper runs the existing active gate separately per arm and additionally
+   requires identical non-GLP profiles and 24 distinct rank invocations. Exit 0
+   requires both passes; 1 is a complete failure and 2 is incomplete or invalid.
+   No pooling across GLP, replacement of failed tasks or change to the parent
+   gate. Even a full pass is not permission to serve. Warm reuse, branching,
+   cancellation races, SSD reload, concurrent slots, speculation, packed paths
+   and graph capture require independent state and continuation tests.

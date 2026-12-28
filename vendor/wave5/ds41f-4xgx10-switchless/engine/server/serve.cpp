@@ -49,6 +49,7 @@
 #include "dspark/dspark.h"
 #include "server/serve.h"
 #include "server/snapshot_policy.h"
+#include "server/cone_policy.h"
 #include "model/decoder_cone.h"
 
 #include <malloc.h>
@@ -1353,6 +1354,13 @@ class Server {
   // A submit: held while its session is in flight (a session's requests run one at a time); waiting while
   // no slot can be had (every slot's session in flight, and no time-slicing); else started.
   void admit(Request&& rq) {
+#ifdef DSGB10_TRIAL_CONE_DIFF
+    if (!cone_policy::diff_start_ok(!flying_.empty())) {
+      done(rq, fe::kError, 0, 0, now_s(), 0, "cone diff trial: overlapping request");
+      Io::forget(rq);
+      return;
+    }
+#endif
     if (flying_.count(rq.h.session_id)) return held_.push_back(std::move(rq));
     const auto it = sess_.find(rq.h.session_id);
     const int need = need_clamped(rq);
@@ -1885,6 +1893,11 @@ class Server {
     else if (h.max_new_tokens < 1) err = "max_new_tokens 0";
     else if (f.rq.stop.size() > (size_t)kMaxStop) err = "more than " + std::to_string(kMaxStop) + " stop ids";
     else if (!(h.temperature >= 0.f) || !(h.top_p > 0.f && h.top_p <= 1.f)) err = "bad sampling parameters";
+#ifdef DSGB10_TRIAL_CONE_DIFF
+    else if (!cone_policy::diff_request_ok((h.flags & fe::kFlagLoop) != 0,
+                                           (h.flags & fe::kFlagPrediction) != 0))
+      err = "cone diff trial: loop and prediction are unsupported";
+#endif
     for (const int32_t t : f.rq.prompt)
       if (err.empty() && (t < 0 || t >= model::kVocab)) err = "token id out of range";
     for (size_t i = 0, end = 0; err.empty() && i < f.rq.spans.size(); ++i) {  // vision: spans in order, all image ids
@@ -2236,7 +2249,12 @@ class Server {
     if (resume) f.resume_s += t_first - t0;
     else f.t_first = t_first;
     if (ced && !cancelled) S->dec_lo = n - ced_ring_valid_rows();
+#ifdef DSGB10_TRIAL_CONE_DIFF
+    if (cone_start && cone_policy::completed_prefill(cancelled, Io::cancelled(f.rq)))
+      S->dec_lo = n - model::cone::window;
+#else
     if (cone_start && !cancelled) S->dec_lo = n - model::cone::window;
+#endif
     auto drain = [&] {
       wd_.started = now_s();
       m_.drain();
