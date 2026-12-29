@@ -45,6 +45,7 @@
 // indexes its file (state.cu); this server writes their histories beside it (keep). The next start
 // whose store reused those files reads them back in (load_kept), and the front-end's session ids find
 // their sessions as before the stop.
+#include "common/drain.h"
 #include "grammar_gate.h"
 #include "dspark/dspark.h"
 #include "server/serve.h"
@@ -213,6 +214,7 @@ class Io {
     if (!cv_.wait_for(l, std::chrono::milliseconds(timeout_ms), [&] { return !ev_.empty(); })) return false;
     e = std::move(ev_.front());
     ev_.pop_front();
+    wave5_drain::update([&](auto& d) { d.busy = 1; --(e.release ? d.releases : d.inbox); });
     return true;
   }
   // a SUBMIT waits to be taken (time-slicing pauses the decode in flight for it)
@@ -226,6 +228,7 @@ class Io {
     if (c->dead) return;
     {
       std::lock_guard<std::mutex> l(wmu_);
+      wave5_drain::update([](auto& d) { ++d.outbound; });
       out_.emplace_back(c, std::move(f));
     }
     wcv_.notify_one();
@@ -270,12 +273,14 @@ class Io {
     if (jf_cnt_.load(std::memory_order_acquire) == 0) return out;
     std::lock_guard<std::mutex> l(jf_mu_);
     out.swap(jf_q_);
+    wave5_drain::update([&](auto& d) { d.hints -= out.size(); });
     jf_cnt_.store(0, std::memory_order_release);
     return out;
   }
   void requeue_jump_forward(JfPending&& jp) {
     std::lock_guard<std::mutex> l(jf_mu_);
     jf_q_.push_back(std::move(jp));
+    wave5_drain::update([](auto& d) { ++d.hints; });
     jf_cnt_.store((uint32_t)jf_q_.size(), std::memory_order_release);
   }
   struct TokenMaskPending {
@@ -290,6 +295,7 @@ class Io {
     if (tm_cnt_.load(std::memory_order_acquire) == 0) return out;
     std::lock_guard<std::mutex> l(tm_mu_);
     out.swap(tm_q_);
+    wave5_drain::update([&](auto& d) { d.hints -= out.size(); });
     tm_cnt_.store(0, std::memory_order_release);
     return out;
   }
@@ -299,6 +305,7 @@ class Io {
     if (pw_cnt_.load(std::memory_order_acquire) == 0) return out;
     std::lock_guard<std::mutex> l(pw_mu_);
     out.swap(pw_q_);
+    wave5_drain::update([&](auto& d) { d.hints -= out.size(); });
     pw_cnt_.store(0, std::memory_order_release);
     return out;
   }
@@ -307,6 +314,7 @@ class Io {
   void push(Event&& e) {
     {
       std::lock_guard<std::mutex> l(mu_);
+      wave5_drain::update([&](auto& d) { ++(e.release ? d.releases : d.inbox); });
       ev_.push_back(std::move(e));
     }
     cv_.notify_one();
@@ -314,6 +322,7 @@ class Io {
 
   // One frame from c: false when the connection is to be closed.
   bool frame(const ConnP& c) {
+    wave5_drain::Pending partial(&wave5_drain::State::reading);
     fe::FrameHeader h;
     if (!read_all(c->fd, &h, sizeof h) || h.size > kMaxFrame) return false;
     std::vector<char> p(h.size);
@@ -408,6 +417,7 @@ class Io {
         std::lock_guard<std::mutex> l(jf_mu_);
         if (jf_q_.size() < 256) {
           jf_q_.push_back(std::move(jp));
+          wave5_drain::update([](auto& d) { ++d.hints; });
           jf_cnt_.store((uint32_t)jf_q_.size(), std::memory_order_release);
         }
       }
@@ -428,6 +438,7 @@ class Io {
         std::lock_guard<std::mutex> l(tm_mu_);
         if (tm_q_.size() < 256) {
           tm_q_.push_back(std::move(tm));
+          wave5_drain::update([](auto& d) { ++d.hints; });
           tm_cnt_.store((uint32_t)tm_q_.size(), std::memory_order_release);
         }
       }
@@ -439,6 +450,7 @@ class Io {
         std::lock_guard<std::mutex> l(pw_mu_);
         if (pw_q_.size() < 64 && std::find(pw_q_.begin(), pw_q_.end(), pw.session_id) == pw_q_.end()) {
           pw_q_.push_back(pw.session_id);
+          wave5_drain::update([](auto& d) { ++d.hints; });
           pw_cnt_.store((uint32_t)pw_q_.size(), std::memory_order_release);
         }
       }
@@ -481,6 +493,7 @@ class Io {
         out_.pop_front();
       }
       if (!f.first->dead && !write_all(f.first->fd, f.second.data(), f.second.size())) f.first->kill();
+      wave5_drain::update([](auto& d) { --d.outbound; });
     }
   }
 
@@ -827,6 +840,21 @@ class Server {
     }
   }
 
+  void observe_scheduler() {
+    wave5_drain::scheduler(slot_, flying_, ready_.size(), held_.size(), wait_.size(), later_.size());
+  }
+
+  bool next_event(Event& e) {
+    observe_scheduler();
+    if (!rot_.empty()) return io_.pop(e, 0);
+    // Only this poll is outside the working phase. DONE can precede cleanup.
+    // Set busy under the event lock before removing an event (Io::pop).
+    wave5_drain::update([](auto& d) { d.busy = 0; });
+    const bool popped = io_.pop(e, 250);
+    wave5_drain::update([](auto& d) { d.busy = 1; });
+    return popped;
+  }
+
   void loop() {
     const BatchPrefillOpts& bp = batch_prefill_opts();
     uint64_t coalesced_req = 0;
@@ -849,7 +877,7 @@ class Server {
         Request rq = std::move(*wit);
         wait_.erase(wit);
         admit(std::move(rq));
-      } else if (io_.pop(e, rot_.empty() ? 250 : 0)) {
+      } else if (next_event(e)) {
         if (e.release) {
           if (flying_.count(e.session)) later_.insert(e.session);
           else release(e.session);
@@ -1629,6 +1657,7 @@ class Server {
       else sp->lo = src->lo, sp->clo = src->clo, sp->w = src->w;
       slot_[s] = h.session_id;
       sp->slot = s;
+      observe_scheduler();
       sp->used = ++clock_;
       sp->t_used = unix_now();
       sp->hist.assign(f.rq.prompt.begin(), f.rq.prompt.begin() + q);
@@ -2031,6 +2060,7 @@ class Server {
     else S->lo = src->lo, S->clo = src->clo, S->w = src->w;
     slot_[s] = h.session_id;
     S->slot = s;
+    observe_scheduler();
     S->used = ++clock_;
     S->t_used = unix_now();
     S->hist.assign(prompt.begin(), prompt.begin() + q);
@@ -2483,6 +2513,7 @@ class Server {
       if (waiting_grammar) std::this_thread::sleep_for(std::chrono::milliseconds(1));
       return;
     }
+    observe_scheduler();
     if (io_.has_jump_forward()) apply_pending_jf(fl);
     const bool grammar_wait = std::any_of(rot_.begin(), rot_.end(), [](const Flight& f) { return f.gated(); });
     const int turn_limit = grammar_wait ? (o_.slice > 0 ? std::min(o_.slice, 8) : 8)

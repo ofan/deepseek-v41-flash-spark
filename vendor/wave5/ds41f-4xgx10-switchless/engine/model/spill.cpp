@@ -1,4 +1,5 @@
 // The store's disk tier + Wave 5 Track C Peer-RAM Ring KV Tier (spill.h).
+#include "common/drain.h"
 #include "model/spill.h"
 
 #include <algorithm>
@@ -217,6 +218,7 @@ void SpillFile::configure_peer_ram(size_t bytes, bool write_through, PeerRdmaTra
   peer_lru_.clear();
   peer_hits_ = peer_misses_ = peer_puts_ = peer_evictions_ = peer_fallbacks_ = peer_crc_errs_ = 0;
   peer_on_ = true;
+  wave5_drain::update([](auto& d) { d.peer = 1; });  // sticky: completion need not mean disk persistence
   std::printf("spill: Peer-RAM KV tier enabled (%.1f MiB pinned/RDMA ring, %s, CRC32 verified)\n",
               cap / 1048576.0, write_through ? "write-through" : "write-back");
 }
@@ -312,7 +314,7 @@ bool SpillFile::peer_store(const uint8_t* src, size_t n, size_t off) {
       lk.unlock();
       if (wb) {
         io_all(true, fd_, wb, victim.len, victim.off, path_);
-        if (!direct_) fdatasync(fd_);
+        if (!direct_ && fdatasync(fd_) != 0) wave5_drain::update([](auto& d) { ++d.write_errors; });
         posix_fadvise(fd_, (off_t)victim.off, (off_t)victim.len, POSIX_FADV_DONTNEED);
       }
       lk.lock();
@@ -346,7 +348,7 @@ bool SpillFile::peer_store(const uint8_t* src, size_t n, size_t off) {
 
   if (wt) {
     io_all(true, fd_, const_cast<uint8_t*>(src), n, off, path_);
-    if (!direct_) fdatasync(fd_);
+    if (!direct_ && fdatasync(fd_) != 0) wave5_drain::update([](auto& d) { ++d.write_errors; });
     posix_fadvise(fd_, (off_t)off, (off_t)n, POSIX_FADV_DONTNEED);
   }
   return true;
@@ -381,6 +383,8 @@ void SpillFile::peer_flush_dirty_to_disk() {
 uint64_t SpillFile::write(const void* src, size_t bytes, size_t off, cudaStream_t st) {
   const size_t n = Pool::round(bytes);
   if (off + n > size_) die("spill: a write of %zu bytes at %zu past the file's %zu", n, off, size_);
+  // Count once, before waiting for staging space, through queue and active write.
+  wave5_drain::update([](auto& d) { ++d.writes; });
   size_t at;
   for (;;) {
     {
@@ -441,6 +445,7 @@ void SpillFile::drop_cache() {
 }
 
 void SpillFile::sync() {
+  wave5_drain::Pending syncing(&wave5_drain::State::syncs);
   if (!pending_.empty()) die("spill: a sync with writes not yet flushed");
   wait(seq_);
   peer_flush_dirty_to_disk();
@@ -449,6 +454,7 @@ void SpillFile::sync() {
 }
 
 void SpillFile::read(void* dst, size_t bytes, size_t off, cudaStream_t st) {
+  wave5_drain::Pending reading(&wave5_drain::State::reads);
   const size_t n = Pool::round(bytes);
   if (n > kReadBuf || off + n > size_) die("spill: a read of %zu bytes at %zu", n, off);
   const int b = rnext_;
@@ -514,7 +520,7 @@ void SpillFile::writer() {
     }
     if (!peer_store(stage_ + j.at, j.n, j.off)) {
       io_all(true, fd_, stage_ + j.at, j.n, j.off, path_);
-      if (!direct_) fdatasync(fd_);
+      if (!direct_ && fdatasync(fd_) != 0) wave5_drain::update([](auto& d) { ++d.write_errors; });
       posix_fadvise(fd_, (off_t)j.off, (off_t)j.n, POSIX_FADV_DONTNEED);
     }
     if (j.last) {
@@ -535,6 +541,7 @@ void SpillFile::writer() {
       q_.pop_front();
       stage_pool_.give_off(j.at, j.n);
       done_ = j.seq;
+      wave5_drain::update([](auto& d) { --d.writes; });
     }
     cv_.notify_all();
   }

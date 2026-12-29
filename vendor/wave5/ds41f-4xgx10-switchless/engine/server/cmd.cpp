@@ -1,4 +1,5 @@
 // Rank 0's commands and what every rank runs alike (cmd.h).
+#include "common/drain.h"
 #include <cstdlib>
 #include "dspark/dspark.h"
 #include "server/cmd.h"
@@ -1314,7 +1315,9 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
   bool prof = false;
   int32_t sampled[model::kMaxRows];
   for (;;) {
+    wave5_drain::update([](auto& d) { d.busy = 0; });
     const Cmd c = bcast(ring, Cmd{});
+    wave5_drain::update([](auto& d) { d.busy = 1; });
     if (c.op == kCmdStop) break;
     NVTX_RANGE("cmd %d pos0 %d rows %d n %d", c.op, c.pos0, c.rows, c.n);
     if ((c.flags & model::kFlagProfile) && !prof) {

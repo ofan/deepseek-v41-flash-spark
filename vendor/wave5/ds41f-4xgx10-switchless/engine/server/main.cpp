@@ -94,6 +94,7 @@
 //   --slots N: N session slots (docs/batching.md, B2): live sessions' states side by side, every step through
 //   the attention kernels' slot tables (serve: N requests decode together); --slot S: the golden modes run
 //   in slot S (the same bits in any slot)
+#include "common/drain.h"
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
@@ -791,6 +792,7 @@ int main(int argc, char** argv) {
   pin_self(15);
   mem_report(a.rank, ("ready after " + std::to_string((int)(now_s() - t0)) + " s").c_str());
 
+  wave5_drain::Reporter drain_reporter(a.mode == "serve", a.rank, a.slots);
   Watchdog wd(a.step_timeout_s, ring);
   if (a.rank != 0) {  // follow rank 0
     follow(m, ring, wd, a.rank);
