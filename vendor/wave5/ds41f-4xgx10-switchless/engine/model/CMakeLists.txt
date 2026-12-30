@@ -1,4 +1,7 @@
-add_library(dsmodel STATIC model.cu ops.cu fused.cu sample.cu prefill.cu state.cu spec.cu wave_probe.cu spill.cpp loop.cu glp.cpp glp.cu)
+add_library(dsmodel STATIC model.cu ops.cu fused.cu sample.cu prefill.cu state.cu spec.cu wave_probe.cu spill.cpp loop.cu glp.cpp glp.cu ben_adapter.cpp)
+set_source_files_properties(ben_adapter.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-fno-fast-math")
+add_executable(ben_adapter_test tests/ben_adapter_test.cpp ben_adapter.cpp)
+target_include_directories(ben_adapter_test PRIVATE ${CMAKE_SOURCE_DIR})
 target_include_directories(dsmodel PUBLIC ${CMAKE_SOURCE_DIR})
 target_link_libraries(dsmodel PUBLIC dsattn dsk_kernels dsgb10_comm engram dsw_loader dspark)
 

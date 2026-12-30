@@ -94,6 +94,7 @@
 //   --slots N: N session slots (docs/batching.md, B2): live sessions' states side by side, every step through
 //   the attention kernels' slot tables (serve: N requests decode together); --slot S: the golden modes run
 //   in slot S (the same bits in any slot)
+#include "model/ben_adapter.h"
 #include "common/drain.h"
 #include <fcntl.h>
 #include <pthread.h>
@@ -611,6 +612,9 @@ int main(int argc, char** argv) {
   signal(SIGABRT, crash_handler);
   setvbuf(stdout, nullptr, _IOLBF, 0);
   const Args a = parse(argc, argv);
+  try {
+    model::detail::check_ben_cache(a.disk_tag, a.disk_gib, a.keep_gib);
+  } catch (const std::exception& e) { die("adapter: %s", e.what()); }
   const double t0 = now_s();
   std::printf("rank %d (%s): the fleet file %s; weights %s", a.rank, comm::fleet(a.fleet).rank[a.rank].name.c_str(),
               comm::fleet(a.fleet).file.c_str(), a.weights.c_str());

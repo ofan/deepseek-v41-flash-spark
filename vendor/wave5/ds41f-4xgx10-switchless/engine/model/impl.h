@@ -54,6 +54,7 @@ constexpr int kMaxSplits = 2 + kIdxTopk / 64;  // sparse_attn split-K: 2 window 
 constexpr size_t kEngramSegMax = (size_t)kMaxRows * kEngramCols * kEngramRow;  // one rank owning every cell
 
 struct LayerW {
+  uint8_t *ben_qa = nullptr, *ben_kv = nullptr, *ben_qb = nullptr, *ben_ob = nullptr;  // L2 BF16
   const uint8_t *wqa, *sqa, *wkv, *skv, *wqb, *sqb, *woa, *soa, *wob, *sob;
   // Wave 4C (DSGB10_DEC_FP4): optional decode-only L3 MXFP4 copies (M <= kLowRows)
   const uint8_t *wqb_4 = nullptr, *sqb_4 = nullptr, *woa_4 = nullptr, *soa_4 = nullptr;
@@ -149,6 +150,11 @@ struct Model::Impl {
 
   // weights
   detail::LayerW lw[kLayers];
+  bool ben = false;
+  int ben_rows = 0;
+  bf16* ben_z = nullptr;
+  float* ben_tmp = nullptr;
+  void ben_project(const bf16* x, int rows, const uint8_t* weight, int n, int k, bf16* out);
   const bf16 *embed = nullptr, *norm_w = nullptr;
   const uint8_t* head = nullptr;
   bool head_coded = false;  // head holds the coded head (code_head): the head GEMVs read it with gemv_bf16x*

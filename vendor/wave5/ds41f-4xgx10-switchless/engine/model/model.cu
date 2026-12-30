@@ -18,6 +18,7 @@
 #include "kernels/common.cuh"
 #include "kernels/w5g_fused_ring.cuh"
 #include "model/impl.h"
+#include "model/ben_adapter.h"
 #include "model/prefill.h"
 #include "model/spec.h"
 #include "model/state.h"
@@ -473,6 +474,13 @@ Model::Impl::~Impl() {
     if (loop_ring_sc0[i]) cudaFree(loop_ring_sc0[i]);
   }
   for (auto& g : graphs) cudaGraphExecDestroy(g.second);
+  if (ben) {
+    cudaFree(ben_z);
+    cudaFree(ben_tmp);
+    for (auto& w : lw) {
+      cudaFree(w.ben_qa); cudaFree(w.ben_kv); cudaFree(w.ben_qb); cudaFree(w.ben_ob);
+    }
+  }
   for (auto& e : ev_pipe) if (e) cudaEventDestroy(e);
   dsk::set_w5b_oea_state(nullptr, 0);
   ops::set_w5b_sample_oea_state(nullptr, 0);
@@ -603,8 +611,35 @@ void Model::Impl::awq_dump_flush() {
   awq_dump.flushed = true;
 }
 
+// BF16 throughout the four modified projections. Do not resnap the small LoRA deltas to FP8.
+void Model::Impl::ben_project(const bf16* in, int rows, const uint8_t* weight, int n, int k, bf16* out) {
+  if (!weight || rows < 1 || rows > ben_rows || n > kQ) die("invalid BF16 adapter projection");
+  if (rows <= kDecodeRows) {
+    dsk::gemv_bf16(in, rows, weight, n, k, nullptr, out, dsk::GemvCfg{1, 1, 4, false, true}, false, st);
+  } else {
+    dsk::gemm_bf16_p(in, rows, weight, n, k, ben_tmp, st);
+    ops::f32_to_bf16(ben_tmp, out, rows * n, st);
+  }
+}
+
 void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
   ch = ring.dev();
+  std::unique_ptr<BenAdapter> adapter;
+  try {
+    const int mode = ben_enabled();
+    int modes[kRanks] = {};
+    ring.allgather_host(&mode, modes, sizeof mode);
+    check_ben_modes(modes);
+    if (mode) {
+      if (glp.on || opt.first_layer || opt.n_layers != kLayers || opt.wave_probe)
+        die("BF16 adapter requires all 40 layers, GLP off and no wave probe");
+      ben = true;
+      adapter = std::make_unique<BenAdapter>(std::getenv("DSGB10_BEN_ADAPTER"), rank);
+      ben_rows = std::max(kMaxRows, opt.prefill_rows);
+      ben_tmp = dalloc<float>((size_t)ben_rows * kQ);
+      ben_z = dalloc<bf16>((size_t)ben_rows * kOPart);
+    }
+  } catch (const std::exception& e) { die("adapter: %s", e.what()); }
   auto need = [&](const std::string& n, dsw::DType t, std::initializer_list<int64_t> shape) -> uint8_t* {
     const dsw::DeviceTensor& d = wf[n];
     if (d.dtype != t || d.ndim != (int)shape.size())
@@ -707,6 +742,25 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
     f8("attn.wq_b", kQ, kQLora, &w.wqb, &w.sqb);
     f8("attn.wo_a", kOPart, kWoaK, &w.woa, &w.soa);
     f8("attn.wo_b", kDim, kOPart, &w.wob, &w.sob);
+    if (ben) {
+      sync();  // finish any L1 conversion before the host merge
+      auto merge = [&](const char* name, int n, int k, const uint8_t* values, const uint8_t* scales) {
+        if (layout(p + "attn." + name + ".scale") != Layout::Natural) die("adapter: non-natural scales");
+        std::vector<uint8_t> src((size_t)n*k), sc(src.size()/1024);
+        CUDA_CHECK(cudaMemcpy(src.data(), values, src.size(), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(sc.data(), scales, sc.size(), cudaMemcpyDeviceToHost));
+        auto result = adapter->merge(L, name, n, k, src, sc);
+        auto* dst = dalloc<uint8_t>(result.size());
+        CUDA_CHECK(cudaMemcpy(dst, result.data(), result.size(), cudaMemcpyHostToDevice));
+        return dst;
+      };
+      try {
+        w.ben_kv = merge("wkv", kKvPart, kDim, w.wkv, w.skv);
+        w.ben_qa = merge("wq_a", kQaPart, kDim, w.wqa, w.sqa);
+        w.ben_ob = merge("wo_b", kDim, kOPart, w.wob, w.sob);
+        w.ben_qb = merge("wq_b", kQ, kQLora, w.wqb, w.sqb);
+      } catch (const std::exception& e) { die("adapter layer %d: %s", L, e.what()); }
+    }
     w.q_norm = reinterpret_cast<const bf16*>(need(p + "attn.q_norm.weight", DType::BF16, {kQLora}));
     w.kv_norm = reinterpret_cast<const bf16*>(need(p + "attn.kv_norm.weight", DType::BF16, {kHead}));
     w.attn_norm = reinterpret_cast<const bf16*>(need(p + "attn_norm.weight", DType::BF16, {kDim}));
@@ -830,7 +884,7 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
         m.sh_c3 = {scode + sn13, (uint32_t)sb3 * 0x01010101u};
         m.sh_c2 = {scode + 2 * sn13, (uint32_t)sb2 * 0x01010101u};
       }
-      if (!(force_fp8 & dsk::kFp8Wob)) {
+      if (!ben && !(force_fp8 & dsk::kFp8Wob)) {
         const bool dec_wob = fp4_layer && (dec_fp4 & 2);
         const bool wide_wob = wfp4_layer && (wide_fp4 & (2 | 16));
         const bool had_wob = dec_wob && ((dec_hadamard & 2) != 0);
@@ -847,7 +901,7 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
           mk_fp4_hess(w.wob, w.sob, kDim, kOPart, &w.wob_4, &w.sob_4, false, s_wob, nullptr);
         }
       }
-      if (!(force_fp8 & dsk::kFp8Woa)) {
+      if (!ben && !(force_fp8 & dsk::kFp8Woa)) {
         const bool dec_woa = fp4_layer && (dec_fp4 & 4);
         const bool wide_woa = wfp4_layer && (wide_fp4 & 16);
         const bool had_woa = dec_woa && ((dec_hadamard & 4) != 0);
@@ -862,7 +916,7 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
           mk_fp4(w.woa, w.soa, kOPart, kWoaK, &w.woa_4, &w.soa_4, false);
         }
       }
-      if (!(force_fp8 & dsk::kFp8Wqb)) {
+      if (!ben && !(force_fp8 & dsk::kFp8Wqb)) {
         const bool dec_wqb = fp4_layer && (dec_fp4 & 8);
         const bool wide_wqb = wfp4_layer && (wide_fp4 & 1);
         const bool had_wqb = (dec_wqb || wide_wqb) && ((dec_hadamard & 8) != 0);
@@ -1070,6 +1124,18 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
   if (opt.n_layers > opt.first_layer)
     std::printf("moe: the experts' scale codes, %.1f MiB: %.2f %% of their 32-scale groups coded\n", code_bytes / 1048576.0,
                 100 * code_share / (opt.n_layers - opt.first_layer));
+  if (ben) {
+    try {
+      const auto digest = adapter->finish();
+      adapter.reset();
+      const int ready = 1;
+      int all[kRanks] = {};
+      ring.allgather_host(&ready, all, sizeof ready);
+      check_ben_modes(all);
+      std::printf("adapter: rank %d afcf9059 GLP off TP attention 160 BF16 projections L2 sha256=%s\n",
+                  rank, digest.c_str());
+    } catch (const std::exception& e) { die("adapter: %s", e.what()); }
+  }
   if (const char* ld = getenv("DSGB10_LOOP_ADAPTER")) {
     if (*ld && loop::load(loop_st, ld, rank, kRanks)) {
       loop::ensure_scratch(loop_st, 8192 + 16);
@@ -1101,8 +1167,8 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
     }
     auto code_layer_core = [&](int L) {
       LayerW& w = lw[L];
-      if (!(dec_fp4 & 8) || !w.wqb_4) try_fp8x_encode(w.wqb, kQ, kQLora, &w.wqb_x, &w.wqb_x_bytes);
-      if (!(dec_fp4 & 2) || !w.wob_4) try_fp8x_encode(w.wob, kDim, kOPart, &w.wob_x, &w.wob_x_bytes);
+      if (!ben && (!(dec_fp4 & 8) || !w.wqb_4)) try_fp8x_encode(w.wqb, kQ, kQLora, &w.wqb_x, &w.wqb_x_bytes);
+      if (!ben && (!(dec_fp4 & 2) || !w.wob_4)) try_fp8x_encode(w.wob, kDim, kOPart, &w.wob_x, &w.wob_x_bytes);
       if (idx_src(L)) try_fp8x_encode(w.ix_wqb, kIdxQ, kQLora, &w.ix_wqb_x, &w.ix_wqb_x_bytes);
     };
     for (int L = opt.first_layer; L < opt.n_layers; ++L) {
@@ -1115,8 +1181,8 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
     }
     for (int L = opt.first_layer; L < opt.n_layers; ++L) {
       LayerW& w = lw[L];
-      try_fp8x_encode(w.wqa, kQaPart, kDim, &w.wqa_x, &w.wqa_x_bytes);
-      try_fp8x_encode(w.wkv, kKvPart, kDim, &w.wkv_x, &w.wkv_x_bytes);
+      if (!ben) try_fp8x_encode(w.wqa, kQaPart, kDim, &w.wqa_x, &w.wqa_x_bytes);
+      if (!ben) try_fp8x_encode(w.wkv, kKvPart, kDim, &w.wkv_x, &w.wkv_x_bytes);
       if (loop_st.loaded) {
         try_fp8x_encode(w.moe.sh_w1, kInterPart, kDim, &w.sh_w1x);
         try_fp8x_encode(w.moe.sh_w3, kInterPart, kDim, &w.sh_w3x);
@@ -1332,7 +1398,11 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   bf16* const ay = (dumps || ncomp || idx_src(L) || ll) ? y : nullptr;
   const bool attn_norm_done = (g_w5l_attn_normed_layer == L);
   g_w5l_attn_normed_layer = -1;
-  if (lx & 1) {  // exact: the fused kernels of a step of at most 8 rows, in two groups
+  if (ben) {
+    dsk::rmsnorm(yraw, w.attn_norm, R, kDim, kNormEps, y, yq, ys, st, norm_nt(c8k, R));
+    ben_project(y, R, w.ben_qa, kQaPart, kDim, pqa);
+    ben_project(y, R, w.ben_kv, kKvPart, kDim, pkv);
+  } else if (lx & 1) {  // exact: the fused kernels of a step of at most 8 rows, in two groups
     for (int r0 = 0; r0 < R; r0 += dsk::kLowRows) {
       const dsk::Fp8Seg g[2] = {{w.wqa, w.sqa, pqa + (size_t)r0 * kQaPart, kQaPart}, {w.wkv, w.skv, pkv + (size_t)r0 * kKvPart, kKvPart}};
       dsk::gemv_fp8_norm(yraw + (size_t)r0 * kDim, w.attn_norm, kNormEps, std::min<int>(dsk::kLowRows, R - r0), g, 2, kDim, c8k, st,
@@ -1425,7 +1495,14 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     dsk::awq_accum_rmsnorm_bf16(qa, w.q_norm, kNormEps, R, kQLora, awq_dump.inv_rms,
                                 awq_dump.sum_wqb + (size_t)L * kQLora, awq_dump.cnt_wqb + L, awq_dump.target_n, st);
   const dsk::Fp8Seg qseg[2] = {{w.wqb, w.sqb, q, kQ}, {w.ix_wqb, w.ix_sqb, iqpre, kIdxQ}};
-  if (ll) {
+  if (ben) {
+    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));
+    ben_project(o, R, w.ben_qb, kQ, kQLora, q);
+    if (idx_src(L)) {
+      if (wide) dsk::gemm_fp8_p(oq, os, R, qseg + 1, 1, kQLora, st);
+      else dsk::gemv_fp8(oq, os, R, w.ix_wqb, w.ix_sqb, kIdxQ, kQLora, iqpre, c8k, st);
+    }
+  } else if (ll) {
     dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));
     if (wide) {
       if (dsk::wide_fp8x_enabled(R) && w.wqb_x && (!idx_src(L) || w.ix_wqb_x)) {
@@ -1542,7 +1619,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   const bool wfp4_ok = wide_fp4_layer(L);
   const bool use_wide_woa4 = wide && (wide_fp4 & 16) && wfp4_ok && w.woa_4 && w.wob_4;
   const bool use_wide_wob4 = wide && (wide_fp4 & 2) && wfp4_ok && w.wob_4;
-  const bool fuse_o8 = !ll && ((wide && !(wx & 2) && !use_wide_woa4 && (use_wide_wob4 || wide_woa_fp8)) ||
+  const bool fuse_o8 = !ben && !ll && ((wide && !(wx & 2) && !use_wide_woa4 && (use_wide_wob4 || wide_woa_fp8)) ||
                        (!wide && !(lx & 2) && R <= kDecodeRows && (dec_fp4 & 4) && w.woa_4));
   attn::sparse_attn(U(q), pos_d, attn::WinBounds{}, R, tab, win, ckv, tk, kmax, w.sink,
                     fuse_o8 ? nullptr : U(o), attn_sp, attn::AttnScratch{po, pml, kMaxSplits}, st, true,
@@ -1562,7 +1639,11 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     return b < 1 ? 1 : b > 48 ? 48 : b;
   }();
   bool attn_ar_done = false;
-  if (ll) {
+  if (ben) {
+    if (wide) dsk::gemm_woa_p(o, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, ben_z, nullptr, nullptr, st);
+    else dsk::gemv_woa(o, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, ben_z, cwoa, false, st, nullptr, nullptr);
+    ben_project(ben_z, R, w.ben_ob, kDim, kOPart, part);
+  } else if (ll) {
     if (wide) dsk::gemm_woa_p(o, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, loop_st.z_woa, nullptr, nullptr, st);
     else dsk::gemv_woa(o, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, loop_st.z_woa, cwoa, false, st, nullptr, nullptr);
     loop::grouped_woa_lora_add(loop_st.z_woa, o, ll->wo_a, loop_st.lora_mid, R, st);
@@ -1753,7 +1834,7 @@ void Model::Impl::l2pf(int win, int L, int R) {
   const bool ixb_x = idx_src(L) && w.ix_wqb_x && (qb4 || qb_x);
   const bool ob_x = !ob4 && w.wob_x;
   const bool g8_x = g8 && w.gate_8x;
-  const dsk::L2pfTarget t[dsk::kL2pfTargets] = {
+  dsk::L2pfTarget t[dsk::kL2pfTargets] = {
       {{qa_x ? w.wqa_x : w.wqa, w.sqa, qa_x ? w.wkv_x : w.wkv, w.skv},
        {qa_x ? w.wqa_x_bytes : (size_t)kQaPart * kDim, s8(kQaPart, kDim),
         qa_x ? w.wkv_x_bytes : (size_t)kKvPart * kDim, s8(kKvPart, kDim)}},
@@ -1781,6 +1862,12 @@ void Model::Impl::l2pf(int win, int L, int R) {
       {{sh4 ? w.moe.sh_w2_4 : w.moe.sh_w2, sh4 ? w.moe.sh_s2_4 : w.moe.sh_s2},
        {sh4 ? (size_t)kDim * kInterPart / 2 : (size_t)kDim * kInterPart,
         sh4 ? (size_t)kDim * kInterPart / 32 : s8(kDim, kInterPart)}}};
+  if (ben) {
+    t[dsk::kL2pfWqa] = {{w.ben_qa, w.ben_kv}, {(size_t)kQaPart * kDim * 2, (size_t)kKvPart * kDim * 2}};
+    t[dsk::kL2pfWqb] = {{w.ben_qb, w.ix_wqb, w.ix_sqb},
+                        {(size_t)kQ * kQLora * 2, ix, ix ? s8(kIdxQ, kQLora) : 0}};
+    t[dsk::kL2pfWob] = {{w.ben_ob}, {(size_t)kDim * kOPart * 2}};
+  }
   fork(sc);
   if (l2_pin_on && win == 4) {
     const void* gptr = g8 ? (const void*)w.gate_8 : (const void*)w.gate;
@@ -2085,7 +2172,7 @@ ffn_after_moe:
       static const bool bf16rs = !getenv("DSGB10_WIDE_BF16RS") || atoi(getenv("DSGB10_WIDE_BF16RS")) != 0;
       const bool next_loop_boundary =
           loop_depth >= 2 && loop_st.loaded && (L + 1 == loop_st.core_start || L + 1 == loop_st.core_end);
-      const bool can_fuse_next_attn = !steer && wide && !dumps && !g_w5l_inj_active && !ll && !(wx & 1) &&
+      const bool can_fuse_next_attn = !ben && !steer && wide && !dumps && !g_w5l_inj_active && !ll && !(wx & 1) &&
                                       L + 1 < opt.n_layers && !active_loop_lora(L + 1) &&
                                       !(engram_layer(L + 1) && store) && !next_loop_boundary &&
                                       norm_nt(c8k, R) == 0 && ops::fused_ar_mhc_wide_enabled();

@@ -62,9 +62,9 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   p.cap = M, p.Q = Q;
   {
     const char* dp_e = std::getenv("DSGB10_PF_DP");
-    p.dp_attn = dp_e && std::atoi(dp_e) != 0;
+    p.dp_attn = !ben && dp_e && std::atoi(dp_e) != 0;
     const char* a32_e = std::getenv("DSGB10_PF_ATTN32");
-    p.dp_attn32 = a32_e && std::atoi(a32_e) != 0;
+    p.dp_attn32 = !ben && a32_e && std::atoi(a32_e) != 0;
     const char* wfp8_e = std::getenv("DSGB10_PF_WOA_FP8");
     p.woa_fp8 = p.dp_attn32 && wfp8_e && std::atoi(wfp8_e) != 0;
     const char* sh_e = std::getenv("DSGB10_PF_SH");
@@ -228,9 +228,9 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
       w.p_hcfn[h] = reinterpret_cast<uint32_t*>(dalloc<uint8_t>(dsk::hc_fn_parts_bytes()));
       dsk::hc_fn_parts(w.hc_fn[h], w.p_hcfn[h], st);
     }
-    g.wqa = dalloc<uint8_t>((size_t)kQLora * kDim);
+    g.wqa = dalloc<uint8_t>((size_t)kQLora * kDim * (ben ? 2 : 1));
     g.sqa = dalloc<uint8_t>((size_t)kQLora / 32 * (kDim / 32));
-    g.wkv = dalloc<uint8_t>((size_t)kHead * kDim);
+    g.wkv = dalloc<uint8_t>((size_t)kHead * kDim * (ben ? 2 : 1));
     g.skv = dalloc<uint8_t>((size_t)kHead / 32 * (kDim / 32));
     if (p.dp_attn && L < 20) {
       g.wqb = dalloc<uint8_t>((size_t)kRanks * kQ * kQLora);
@@ -240,7 +240,7 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
       g.wob_all = dalloc<uint8_t>((size_t)kDim * kRanks * kOPart);
       g.sob_all = dalloc<uint8_t>((size_t)(kDim / 32) * (kRanks * kOPart / 32));
       g.sink = dalloc<float>((size_t)kRanks * kHeads);
-    } else {
+    } else if (!ben) {
       g.wob = dalloc<uint8_t>((size_t)kRanks * kDim * kOPart);
       g.sob = dalloc<uint8_t>((size_t)kRanks * (kDim / 32) * (kOPart / 32));
     }
@@ -268,7 +268,14 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
                                {w.skv, g.skv, (size_t)kKvPart / 32 * (kDim / 32)},
                                {w.wob, dp ? tmp_wob : g.wob, (size_t)kDim * kOPart},
                                {w.sob, dp ? tmp_sob : g.sob, (size_t)(kDim / 32) * (kOPart / 32)}};
-    comm::allgather_multi(ch, ga, 6, st);
+    if (ben) {
+      // L2 is row-tiled in groups of eight; both row shards are tile aligned.
+      const comm::AgSeg gb[2] = {{w.ben_qa, g.wqa, (size_t)kQaPart * kDim * 2},
+                                 {w.ben_kv, g.wkv, (size_t)kKvPart * kDim * 2}};
+      comm::allgather_multi(ch, gb, 2, st);
+    } else {
+      comm::allgather_multi(ch, ga, 6, st);
+    }
     if (dp) {
       const comm::AgSeg gd[5] = {{w.wqb, g.wqb, (size_t)kQ * kQLora},
                                  {w.sqb, g.sqb, (size_t)(kQ / 32) * (kQLora / 32)},
@@ -572,7 +579,7 @@ void Model::Impl::boundary_p(int M, const bf16* sub, const bf16* res, const floa
       b.xs = p.ys + (size_t)p.r0 * (kDim / 32);
     }
     b.pre_out = pre_out, b.post_out = post_out, b.comb_out = comb_out;
-    b.skip_x_out = (nh == 0 && !kv_src(nL) && !idx_src(nL) && !active_loop_lora(nL));
+    b.skip_x_out = !ben && (nh == 0 && !kv_src(nL) && !idx_src(nL) && !active_loop_lora(nL));
   }
   dsk::hc_boundary_p(b, M, st);
 }
@@ -685,7 +692,12 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   if (n > 0) {
     const dsk::Fp8Seg seg[2] = {{g.wqa, g.sqa, p.qa + (size_t)r0 * kQLora, kQLora},
                                 {g.wkv, g.skv, p.kvx + (size_t)r0 * kHead, kHead}};
-    dsk::gemm_fp8_p(p.yq + (size_t)r0 * kDim, p.ys + (size_t)r0 * (kDim / 32), n, seg, 2, kDim, st);
+    if (ben) {
+      ben_project(p.y, n, g.wqa, kQLora, kDim, p.qa + (size_t)r0 * kQLora);
+      ben_project(p.y, n, g.wkv, kHead, kDim, p.kvx + (size_t)r0 * kHead);
+    } else {
+      dsk::gemm_fp8_p(p.yq + (size_t)r0 * kDim, p.ys + (size_t)r0 * (kDim / 32), n, seg, 2, kDim, st);
+    }
     if (ll) {
       loop::lora_add_bf16(p.qa + (size_t)r0 * kQLora, p.y, ll->wq_a, loop_st.lora_mid, n, st);
       loop::lora_add_bf16(p.kvx + (size_t)r0 * kHead, p.y, ll->wkv, loop_st.lora_mid, n, st);
@@ -873,7 +885,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   if (pr) prof_rec(p, Prefill::kPrKv, st);
   // queries: q_norm, act_quant, wq_b; the index layers' top-k
   static const bool rep_fp4 = getenv("DSGB10_PF_REPLAY_FP4") && atoi(getenv("DSGB10_PF_REPLAY_FP4")) != 0;
-  const bool use_rep_fp4 = !ll && rep_fp4 && p.dense_fp4 && !p.fp8_layer(L) && L >= 20 && L < kLayers - 1 && w.wqb_4 && w.wob_4;
+  const bool use_rep_fp4 = !ben && !ll && rep_fp4 && p.dense_fp4 && !p.fp8_layer(L) && L >= 20 && L < kLayers - 1 && w.wqb_4 && w.wob_4;
   if (use_rep_fp4) {
     attn::q_norm(U(p.qa), U(w.q_norm), U(p.qr), M, st);
     if (idx_src(L)) {
@@ -889,7 +901,8 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
     attn::q_norm(U(p.qa), U(w.q_norm), U(p.qr), M, st);
     dsk::act_quant(p.qr, M, kQLora, p.qq, p.qs, st);
     const dsk::Fp8Seg qseg{w.wqb, w.sqb, p.q, kQ};
-    dsk::gemm_fp8_p(p.qq, p.qs, M, &qseg, 1, kQLora, st);
+    if (ben) ben_project(p.qr, M, w.ben_qb, kQ, kQLora, p.q);
+    else dsk::gemm_fp8_p(p.qq, p.qs, M, &qseg, 1, kQLora, st);
     if (ll) loop::lora_add_bf16(p.q, p.qr, ll->wq_b, loop_st.lora_mid, M, st);
     if (pr) prof_rec(p, Prefill::kPrIdx, st);
     if (idx_src(L)) index_p(L, a, M);
@@ -908,7 +921,12 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
     CUDA_CHECK(cudaMemcpyAsync(snap_sc(sn.second, L), p.lin_sc + off * (kHead / 32), kSnapSc, cudaMemcpyDeviceToDevice, st));
   }
   if (pr) prof_rec(p, Prefill::kPrWoa, st);
-  if (ll) {
+  if (ben) {
+    dsk::gemm_woa_p(p.o, M, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, ben_z, nullptr, nullptr, st);
+    ben_project(ben_z, M, w.ben_ob, kDim, kOPart, p.part);
+    comm::reduce_scatter_rows_bf16(ch, p.part, kDim, p.sub, kDim, Q, kDim, st, kRsBlocks);
+    if (n > 0) boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
+  } else if (ll) {
     dsk::gemm_woa_p(p.o, M, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, loop_st.z_woa, nullptr, nullptr, st);
     loop::grouped_woa_lora_add(loop_st.z_woa, p.o, ll->wo_a, loop_st.lora_mid, M, st);
     dsk::act_quant(loop_st.z_woa, M, kOPart, p.oq, p.os, st);
@@ -1446,7 +1464,7 @@ void Model::Impl::ced_replay(int P, const std::vector<std::pair<int, uint8_t*>>&
     for (int L = 20; L < kLayers; ++L) {
       NVTX_RANGE("rep L%02d", L);
       if (spec) spec_prefill_hidden(L, s, M, {});
-      if (l39_m1 && L == kLayers - 1 && !glp_active(L) && !active_loop_lora(L) && !(opt.wave_probe >> L & 1)) {
+      if (!ben && l39_m1 && L == kLayers - 1 && !glp_active(L) && !active_loop_lora(L) && !(opt.wave_probe >> L & 1)) {
         last_layer_m1_p(s, M, snaps, s);
       } else {
         attention_p(L, s, M, snaps, s);
@@ -1513,7 +1531,7 @@ void Model::Impl::ced_replay(int P, const std::vector<std::pair<int, uint8_t*>>&
       }
       NVTX_RANGE("pyr L%02d m=%d", L, m_cur);
       if (spec) spec_prefill_hidden(L, s_cur, m_cur, {});
-      if (l39_m1 && L == kLayers - 1 && !glp_active(L) && !active_loop_lora(L) && !(opt.wave_probe >> L & 1)) {
+      if (!ben && l39_m1 && L == kLayers - 1 && !glp_active(L) && !active_loop_lora(L) && !(opt.wave_probe >> L & 1)) {
         last_layer_m1_p(s_cur, m_cur, snaps, s_cur);
       } else {
         attention_p(L, s_cur, m_cur, snaps, s_cur);
@@ -1629,7 +1647,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
       if (spec) spec_prefill_hidden(L, a, M, snap_pos);
       if (!ced && L >= 37 && !feat_dir().empty()) feat_hidden(p, L, st);
       static const bool l39_m1_pf = !std::getenv("DSGB10_PF_L39_M1") || std::atoi(std::getenv("DSGB10_PF_L39_M1")) != 0;
-      if (l39_m1_pf && !ced && L == kLayers - 1 && !glp_active(L) && sp != nullptr && M > 1 && feat_dir().empty() &&
+      if (!ben && l39_m1_pf && !ced && L == kLayers - 1 && !glp_active(L) && sp != nullptr && M > 1 && feat_dir().empty() &&
           !active_loop_lora(L) && !(opt.wave_probe >> L & 1)) {
         last_layer_m1_p(a, M, snaps);
       } else {
@@ -1786,7 +1804,12 @@ void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const i
   if (n > 0) {
     const dsk::Fp8Seg seg[2] = {{g.wqa, g.sqa, p.qa + (size_t)r0 * kQLora, kQLora},
                                 {g.wkv, g.skv, p.kvx + (size_t)r0 * kHead, kHead}};
-    dsk::gemm_fp8_p(p.yq + (size_t)r0 * kDim, p.ys + (size_t)r0 * (kDim / 32), n, seg, 2, kDim, st);
+    if (ben) {
+      ben_project(p.y, n, g.wqa, kQLora, kDim, p.qa + (size_t)r0 * kQLora);
+      ben_project(p.y, n, g.wkv, kHead, kDim, p.kvx + (size_t)r0 * kHead);
+    } else {
+      dsk::gemm_fp8_p(p.yq + (size_t)r0 * kDim, p.ys + (size_t)r0 * (kDim / 32), n, seg, 2, kDim, st);
+    }
     if (ncomp) {
       dsk::gemm_bf16_p(p.y, n, g.ckv, kHead, kDim, p.ckvf + (size_t)r0 * kHead, st);
       if (ncomp > 1) dsk::gemm_bf16_p(p.y, n, g.cgate, kHead, kDim, p.cscf + (size_t)r0 * kHead, st);
@@ -1913,7 +1936,7 @@ void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const i
                         any_warm ? p.seg_base : nullptr);
   emit_comp();
   static const bool rep_fp4 = getenv("DSGB10_PF_REPLAY_FP4") && atoi(getenv("DSGB10_PF_REPLAY_FP4")) != 0;
-  const bool use_rep_fp4 = rep_fp4 && p.dense_fp4 && !fp8_L && L >= 20 && L < kLayers - 1 && w.wqb_4 && w.wob_4;
+  const bool use_rep_fp4 = !ben && rep_fp4 && p.dense_fp4 && !fp8_L && L >= 20 && L < kLayers - 1 && w.wqb_4 && w.wob_4;
   auto run_batch_idx = [&] {
     if (!need_idx) return;
     if (n > 0) {
@@ -1946,7 +1969,8 @@ void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const i
   } else {
     dsk::act_quant(p.qr, M, kQLora, p.qq, p.qs, st);
     const dsk::Fp8Seg qseg{w.wqb, w.sqb, p.q, kQ};
-    dsk::gemm_fp8_p(p.qq, p.qs, M, &qseg, 1, kQLora, st);
+    if (ben) ben_project(p.qr, M, w.ben_qb, kQ, kQLora, p.q);
+    else dsk::gemm_fp8_p(p.qq, p.qs, M, &qseg, 1, kQLora, st);
     run_batch_idx();
   }
   {
@@ -1967,7 +1991,12 @@ void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const i
     }
     dsk::sparse_attn_p(U(p.q), p.pos, M, tab, lin_win, ckv, tk, kmax, w.sink, U(p.o), st, 0, p.seg_base, win_lo_d);
   }
-  if (use_rep_fp4) {
+  if (ben) {
+    dsk::gemm_woa_p(p.o, M, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, ben_z, nullptr, nullptr, st);
+    ben_project(ben_z, M, w.ben_ob, kDim, kOPart, p.part);
+    comm::reduce_scatter_rows_bf16(ch, p.part, kDim, p.sub, kDim, Q, kDim, st, kRsBlocks);
+    if (n > 0) boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
+  } else if (use_rep_fp4) {
     uint8_t* o8q = reinterpret_cast<uint8_t*>(p.part);
     uint8_t* o8s = o8q + (size_t)M * kQ;
     dsk::act_quant(p.o, M, kQ, o8q, o8s, st);
