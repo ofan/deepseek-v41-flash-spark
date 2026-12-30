@@ -44,7 +44,7 @@ fn usage() -> ! {
                                 ids (N.out.json; debugging and bench traces)
       --hold-s N                while the engine is down (the ring lent, or a restart), a request
                                 waits this long (600), then is answered 503 with Retry-After: 60
-      --admin-socket PATH       commands from service.sh (mode 600): status, hold IDLE_S, release
+      --admin-socket PATH       commands (mode 600): status, hold IDLE_S, release, fence-status, fence-enter TOKEN RUNID, fence-clear TOKEN RUNID
       --table-file PATH         the session table, saved here at a stop and taken back at the next
                                 start (mode 600, in a directory of mode 700; it holds the
                                 conversations' text), so that the engine's kept sessions are found again
@@ -276,7 +276,7 @@ fn admin(args: &[String]) {
         std::process::exit(2)
     };
     let mut s = std::os::unix::net::UnixStream::connect(&sock).unwrap_or_else(|e| fail(e));
-    s.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap_or_else(|e| fail(e));
+    s.set_read_timeout(Some(std::time::Duration::from_secs(75))).unwrap_or_else(|e| fail(e));
     writeln!(s, "{}", words.join(" ")).unwrap_or_else(|e| fail(e));
     let mut reply = String::new();
     s.read_to_string(&mut reply).unwrap_or_else(|e| fail(e));
@@ -285,6 +285,7 @@ fn admin(args: &[String]) {
         std::process::exit(2);
     }
     print!("{reply}");
+    if words[0].starts_with("fence-") && !reply.starts_with("ok token ") { std::process::exit(2); }
 }
 
 fn mock_engine(args: &[String]) {

@@ -157,6 +157,20 @@ Cmd bcast(comm::Ring& ring, const Cmd& mine) {
   return out;
 }
 
+fe::FenceAck fence_sync(model::Model& m, comm::Ring& ring, int rank, const Cmd& c) {
+  static_assert(model::kRanks == fe::kFenceRanks);
+  fe::FenceRequest r{};
+  std::memcpy(&r, c.tokens, sizeof r);
+  d5::Witness mine{r.token, r.expect_run_id, 0, uint32_t(rank), 0};
+  m.drain();
+  if (cudaDeviceSynchronize() != cudaSuccess) mine.error = fe::kFenceGpuSync;
+  else if (!m.fence_kv()) mine.error = fe::kFenceKvSync;
+  else mine.bytes = m.state_bytes() + m.state_disk_bytes();
+  d5::Ranks all{};
+  ring.allgather_host(&mine, all.data(), sizeof mine);
+  return d5::collect(r, all);
+}
+
 void bcast_payload(comm::Ring& ring, void* data, size_t nbytes, int /*rank*/) {
   ring.bcast_host(data, nbytes);
 }
@@ -1319,6 +1333,12 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
     const Cmd c = bcast(ring, Cmd{});
     wave5_drain::update([](auto& d) { d.busy = 1; });
     if (c.op == kCmdStop) break;
+    if (c.op == kCmdFence) {
+      wd.arm("D5 fence");
+      (void)fence_sync(m, ring, rank, c);
+      wd.started = 0;
+      continue;
+    }
     NVTX_RANGE("cmd %d pos0 %d rows %d n %d", c.op, c.pos0, c.rows, c.n);
     if ((c.flags & model::kFlagProfile) && !prof) {
       CUDA_CHECK(cudaProfilerStart());

@@ -360,6 +360,7 @@ class Model {
   size_t state_bytes() const;                  // device memory the store holds
   // Wait for everything queued.
   void drain();
+  bool fence_kv();  // owner only, following GPU drain
   std::string hang_diag() const;
 
   // launch + wait: sampled [R] (host) gets the chosen token of each row, the same everywhere.

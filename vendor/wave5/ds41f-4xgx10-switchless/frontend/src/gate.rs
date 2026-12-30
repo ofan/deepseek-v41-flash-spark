@@ -25,6 +25,7 @@ struct State {
     held: Option<Instant>,
     /// the server is shutting down: waiting requests are answered at once
     closing: bool,
+    fence_hold: bool,
     in_flight: u32,
     waiting: u32,
     /// the last request's arrival, start or end, whether it passed or not
@@ -38,6 +39,7 @@ pub struct Gate {
     st: Mutex<State>,
     hold: Duration,
     notify: Notify,
+    fence_command_lock: tokio::sync::Mutex<()>,
 }
 
 /// A request in flight: dropping it counts the request done.
@@ -82,9 +84,10 @@ pub enum Refused {
 impl Gate {
     pub fn new(hold: Duration) -> Arc<Gate> {
         Arc::new(Gate {
-            st: Mutex::new(State { held: None, closing: false, in_flight: 0, waiting: 0, last: Instant::now(), passed: 0, refused: 0 }),
+            st: Mutex::new(State { held: None, closing: false, fence_hold: false, in_flight: 0, waiting: 0, last: Instant::now(), passed: 0, refused: 0 }),
             hold,
             notify: Notify::new(),
+            fence_command_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -104,6 +107,7 @@ impl Gate {
             if s.closing {
                 return Err(Refused::Closing);
             }
+            if s.fence_hold { return Err(Refused::Held(Duration::ZERO)); }
             if s.held.is_none() && connected() {
                 s.in_flight += 1;
                 s.last = Instant::now();
@@ -119,6 +123,7 @@ impl Gate {
                 if s.closing {
                     return Err(Refused::Closing);
                 }
+                if s.fence_hold { return Err(Refused::Held(Duration::ZERO)); }
                 if s.held.is_none() && connected() {
                     s.in_flight += 1;
                     s.last = Instant::now();
@@ -180,7 +185,7 @@ impl Gate {
         let s = self.st.lock().unwrap();
         format!(
             "held {} in_flight {} waiting {} idle_s {} engine {} held_s {} passed {} refused {}",
-            s.held.is_some() as u8,
+            (s.fence_hold || s.held.is_some()) as u8,
             s.in_flight,
             s.waiting,
             s.last.elapsed().as_secs(),
@@ -194,12 +199,50 @@ impl Gate {
     /// Whether a request would pass now, without waiting: the ring not lent, the engine connected.
     pub fn open(&self, connected: bool) -> bool {
         let s = self.st.lock().unwrap();
-        !s.closing && s.held.is_none() && connected
+        !s.closing && !s.fence_hold && s.held.is_none() && connected
     }
 
     /// Whether requests wait because the ring is lent (for /health).
     pub fn held(&self) -> bool {
-        self.st.lock().unwrap().held.is_some()
+        let s = self.st.lock().unwrap();
+        s.fence_hold || s.held.is_some()
+    }
+
+    async fn fence_command(&self, line: &str, engine: &EngineClient) -> String {
+        let w: Vec<_> = line.split_whitespace().collect();
+        let (op, token, run) = match w.as_slice() {
+            ["fence-status"] => (2, 0, 0),
+            [cmd @ ("fence-enter" | "fence-clear"), t, r] => {
+                match (t.parse::<u64>(), r.parse::<u64>()) {
+                    (Ok(t), Ok(r)) if t != 0 && r != 0 => (if *cmd == "fence-enter" { 1 } else { 3 }, t, r),
+                    _ => return "error: token and runid must be nonzero integers".into(),
+                }
+            }
+            _ => return "error: fence-status | fence-enter TOKEN RUNID | fence-clear TOKEN RUNID".into(),
+        };
+        let _command = self.fence_command_lock.lock().await;
+        // STATUS never mutates admission. Pin a separate local hold before
+        // sending ENTER, so ordinary hold/release cannot bypass a failed drain.
+        if op != 2 {
+            let mut s = self.st.lock().unwrap();
+            if s.closing || s.in_flight != 0 || s.waiting != 0 {
+                return format!("error: busy in_flight {} waiting {}", s.in_flight, s.waiting);
+            }
+            s.fence_hold = true;
+        }
+        match engine.fence(op, token, run).await {
+            Ok(a) => {
+                if op == 3 {
+                    self.st.lock().unwrap().fence_hold = false;
+                    self.notify.notify_waiters();
+                }
+                let s = self.st.lock().unwrap();
+                format!("ok token {} run_id {} state {} error {} rank_mask {} expected_ranks {} kv_bytes {} receipt {} frontend_hold {} in_flight {} waiting {}",
+                    a.token, a.run_id, a.state, a.error, a.rank_mask, a.expected_ranks, a.kv_bytes, a.receipt,
+                    s.fence_hold as u8, s.in_flight, s.waiting)
+            }
+            Err(e) => format!("error: {e}"),
+        }
     }
 
     /// One admin command: `status`, `hold IDLE_S` or `release`; its one-line answer.
@@ -212,6 +255,7 @@ impl Gate {
                 Err(_) => "error: hold IDLE_S (seconds)".into(),
             },
             ["release"] => {
+                if self.st.lock().unwrap().fence_hold { return "error: fence hold requires fence-clear".into(); }
                 self.release();
                 "ok".into()
             }
@@ -240,7 +284,11 @@ pub async fn admin(gate: Arc<Gate>, engine: EngineClient, path: PathBuf) -> std:
             let mut rd = BufReader::new(rd.take(256));
             let got = tokio::time::timeout(Duration::from_secs(5), rd.read_line(&mut line)).await;
             let reply = match got {
-                Ok(Ok(_)) => gate.command(line.trim(), engine.is_connected()),
+                Ok(Ok(_)) => {
+                    let command = line.trim();
+                    if command.starts_with("fence-") { gate.fence_command(command, &engine).await }
+                    else { gate.command(command, engine.is_connected()) }
+                },
                 _ => "error: no command".into(),
             };
             let _ = wr.write_all(format!("{reply}\n").as_bytes()).await;

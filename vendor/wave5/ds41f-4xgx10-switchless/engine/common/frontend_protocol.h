@@ -5,6 +5,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <string>
+
+#include "common/keepfile.h"
 
 namespace fe {
 
@@ -20,10 +23,12 @@ enum MsgType : uint16_t {
   kJumpForward = 0x05,  // JumpForwardHeader, uint32 tokens[n_tokens]
   kTokenMask = 0x06,    // TokenMaskHeader, uint32 words[n_words] (0 = clear, 4040 = 129280-vocab bitset)
   kPrewarm = 0x07,      // Prewarm (8 bytes LE: session_id)
+  kFence = 0x08,        // FenceRequest (24 bytes LE)
   // rank 0 -> front-end
   kHelloEngine = 0x81,  // HelloEngine, char name[name_len]
   kTokens = 0x82,       // TokensHeader, uint32 ids[n], [float logprob[n]], [TopLogprob top[n * n_top]]
   kDone = 0x83,         // DoneHeader, char error[error_len]
+  kFenceAck = 0x84,     // FenceAck (48 bytes LE)
 };
 
 struct FrameHeader {
@@ -187,6 +192,125 @@ static_assert(offsetof(TokenMaskHeader, n_words) == 8);
 static_assert(offsetof(TokenMaskHeader, flags) == 12);
 static_assert(sizeof(Prewarm) == 8);
 static_assert(offsetof(Prewarm, session_id) == 0);
+
+// D5: durable ingress fencing and acknowledgements across the front-end, rank 0 / TP4, and KV/spill.
+constexpr uint32_t kFenceRanks = 4;
+enum FenceOp : uint32_t {
+  kFenceEnter = 1,   // stop admissions, drain accepted work, sync GPU/KV on all ranks, persist Acked
+  kFenceStatus = 2,  // read the durable record; does not change it
+  kFenceClear = 3,   // explicitly clear a durable Fenced/Acked record with the same token
+};
+enum FenceState : uint32_t {
+  kFenceOpen = 0,
+  kFenceFenced = 1,
+  kFenceAcked = 2,
+  kFenceCleared = 3,
+};
+enum FenceError : uint32_t {
+  kFenceOk = 0,
+  kFenceBadRequest = 1,
+  kFenceRunMismatch = 2,
+  kFenceAlreadyFenced = 3,
+  kFenceDrainTimeout = 4,
+  kFenceGpuSync = 5,
+  kFenceKvSync = 6,
+  kFenceRankMissing = 7,
+  kFencePersist = 8,
+  kFenceStaleToken = 9,
+  kFenceBusy = 10,
+  kFenceClearRefused = 11,
+};
+
+struct FenceRequest {
+  uint64_t token;          // nonzero for Enter/Clear; zero is allowed for Status
+  uint64_t expect_run_id;  // 0 allowed only on status; otherwise pin the engine run
+  uint32_t op;             // FenceOp
+  uint32_t expected_ranks; // kFenceRanks
+};
+
+struct FenceAck {
+  uint64_t token;
+  uint64_t run_id;
+  uint64_t kv_bytes;        // KV bytes resident + spilled after the all-rank sync
+  uint64_t receipt;         // FNV-1a over token/run/state/rank_mask/kv_bytes (0 for Fenced)
+  uint32_t state;           // FenceState
+  uint32_t error;           // FenceError (0 on success)
+  uint32_t rank_mask;       // every rank that completed the sync; success requires 0xF
+  uint32_t expected_ranks;  // kFenceRanks
+};
+
+static_assert(sizeof(FenceRequest) == 24);
+static_assert(offsetof(FenceRequest, token) == 0);
+static_assert(offsetof(FenceRequest, expect_run_id) == 8);
+static_assert(offsetof(FenceRequest, op) == 16);
+static_assert(offsetof(FenceRequest, expected_ranks) == 20);
+static_assert(sizeof(FenceAck) == 48);
+static_assert(offsetof(FenceAck, token) == 0);
+static_assert(offsetof(FenceAck, run_id) == 8);
+static_assert(offsetof(FenceAck, kv_bytes) == 16);
+static_assert(offsetof(FenceAck, receipt) == 24);
+static_assert(offsetof(FenceAck, state) == 32);
+static_assert(offsetof(FenceAck, error) == 36);
+static_assert(offsetof(FenceAck, rank_mask) == 40);
+static_assert(offsetof(FenceAck, expected_ranks) == 44);
+
+inline uint64_t fence_receipt(uint64_t token, uint64_t run_id, uint64_t kv_bytes, uint32_t state,
+                              uint32_t rank_mask, uint32_t expected_ranks) {
+  uint8_t b[36];
+  for (int i = 0; i < 8; ++i) {
+    b[i] = uint8_t(token >> (8 * i));
+    b[8 + i] = uint8_t(run_id >> (8 * i));
+    b[16 + i] = uint8_t(kv_bytes >> (8 * i));
+  }
+  for (int i = 0; i < 4; ++i) {
+    b[24 + i] = uint8_t(state >> (8 * i));
+    b[28 + i] = uint8_t(rank_mask >> (8 * i));
+    b[32 + i] = uint8_t(expected_ranks >> (8 * i));
+  }
+  return keepfile::fnv(b, sizeof b);
+}
+
+inline bool decode_fence_request(const void* payload, size_t payload_size, FenceRequest* out) {
+  if (!payload || !out || payload_size != sizeof(FenceRequest)) return false;
+  FenceRequest r{};
+  std::memcpy(&r, payload, sizeof r);
+  if (r.op < kFenceEnter || r.op > kFenceClear) return false;
+  if (r.expected_ranks != kFenceRanks) return false;
+  if (r.op != kFenceStatus && (!r.token || !r.expect_run_id)) return false;
+  *out = r;
+  return true;
+}
+
+inline bool decode_fence_ack(const void* payload, size_t payload_size, FenceAck* out) {
+  if (!payload || !out || payload_size != sizeof(FenceAck)) return false;
+  FenceAck a{};
+  std::memcpy(&a, payload, sizeof a);
+  if (a.state > kFenceCleared || a.error > kFenceClearRefused) return false;
+  if (a.expected_ranks != kFenceRanks) return false;
+  if ((a.rank_mask & ~((1u << kFenceRanks) - 1u)) != 0) return false;
+  if (!a.error) {
+    if (!a.run_id || ((a.state == kFenceOpen) != (a.token == 0))) return false;
+    if (a.state != kFenceAcked && (a.receipt || a.kv_bytes)) return false;
+    if (a.rank_mask != (a.state >= kFenceAcked ? (1u << kFenceRanks) - 1u : 0u)) return false;
+  }
+  if (a.state == kFenceAcked && a.error == kFenceOk) {
+    if (a.rank_mask != (1u << kFenceRanks) - 1u) return false;
+    if (a.receipt != fence_receipt(a.token, a.run_id, a.kv_bytes, a.state, a.rank_mask, a.expected_ranks))
+      return false;
+  }
+  *out = a;
+  return true;
+}
+
+// Validate an acknowledgement against the request. Error acks are returned as errors (fail closed).
+inline bool fence_ack_matches(const FenceRequest& req, const FenceAck& a) {
+  FenceRequest checked{};
+  FenceAck decoded{};
+  if (!decode_fence_request(&req, sizeof req, &checked) || !decode_fence_ack(&a, sizeof a, &decoded) || a.error ||
+      (req.expect_run_id && a.run_id != req.expect_run_id) || (req.token && a.token != req.token)) return false;
+  return req.op == kFenceStatus || (req.op == kFenceEnter && a.state == kFenceAcked) ||
+         (req.op == kFenceClear && a.state == kFenceCleared);
+}
 
 // Validate and decode a kJumpForward frame payload (bytes after FrameHeader).
 // Checks exact payload size == sizeof(JumpForwardHeader) + n_tokens * 4, 1 <= n_tokens <= 64,

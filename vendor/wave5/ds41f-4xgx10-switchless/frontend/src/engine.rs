@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, oneshot};
 
 #[derive(Debug)]
 pub enum Event {
@@ -26,6 +26,8 @@ struct Pending {
 struct Conn {
     tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
     pending: HashMap<u64, Pending>,
+    fence: Option<oneshot::Sender<Vec<u8>>>,
+    fence_poisoned: bool,
 }
 
 struct Inner {
@@ -34,6 +36,7 @@ struct Inner {
     connected: AtomicBool,
     next_req: AtomicU64,
     info: watch::Sender<Option<Arc<HelloEngine>>>,
+    fence_lock: tokio::sync::Mutex<()>,
 }
 
 #[derive(Clone)]
@@ -51,6 +54,7 @@ impl EngineClient {
             connected: AtomicBool::new(false),
             next_req: AtomicU64::new(1),
             info,
+            fence_lock: tokio::sync::Mutex::new(()),
         });
         tokio::spawn(run(inner.clone()));
         EngineClient { inner }
@@ -91,6 +95,38 @@ impl EngineClient {
         }
         c.pending.insert(req_id, Pending { tx, n_top });
         Ok((req_id, rx))
+    }
+
+    /// One outstanding fence operation on the existing engine connection.
+    pub async fn fence(&self, op: u32, token: u64, run: u64) -> Result<crate::protocol::FenceAck, String> {
+        let _lock = self.inner.fence_lock.lock().await;
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut c = self.inner.conn.lock().unwrap();
+            if c.fence_poisoned || c.fence.is_some() { return Err("fence channel is uncertain".into()); }
+            let w = c.tx.as_ref().ok_or("engine not connected")?;
+            w.send(crate::protocol::fence_request(op, token, run)).map_err(|_| "engine disconnected")?;
+            c.fence = Some(tx);
+        }
+        let result = tokio::time::timeout(Duration::from_secs(70), rx).await;
+        match result {
+            // A definite refusal consumes the reply, without authorizing a
+            // release. The operator may query status and retry on this socket.
+            Ok(Ok(p)) if p.len() == 48 && p[36..40] != [0; 4] => {
+                let e = u32::from_le_bytes(p[36..40].try_into().unwrap());
+                Err(format!("engine refused fence: code {e}"))
+            }
+            Ok(Ok(p)) => match crate::protocol::fence_ack(&p, op, token, run) {
+                Ok(a) => Ok(a),
+                Err(e) => { self.inner.conn.lock().unwrap().fence_poisoned = true; Err(e) }
+            },
+            Ok(Err(_)) => Err("fence channel disconnected".into()),
+            Err(_) => {
+                let mut c = self.inner.conn.lock().unwrap();
+                c.fence_poisoned = true;
+                Err("fence timeout or disconnect".into())
+            }
+        }
     }
 
     pub fn cancel(&self, req_id: u64) {
@@ -169,6 +205,8 @@ async fn run(inner: Arc<Inner>) {
                 let pending = {
                     let mut c = inner.conn.lock().unwrap();
                     c.tx = None;
+                    c.fence.take();
+                    c.fence_poisoned = false;
                     std::mem::take(&mut c.pending)
                 };
                 for (req_id, p) in pending {
@@ -268,6 +306,12 @@ async fn connection(inner: &Arc<Inner>, stream: UnixStream) -> Result<(), String
             Ok(None) => break Ok(()),
             Err(e) => break Err(e.to_string()),
         };
+        if ty == crate::protocol::T_FENCE_ACK {
+            let sender = inner.conn.lock().unwrap().fence.take();
+            if let Some(sender) = sender { let _ = sender.send(payload.clone()); }
+            else { break Err("unsolicited fence ack".into()); }
+            continue;
+        }
         // Lazy closure: only touches `local_pending` (and `inner.conn` on cache miss) when TOK_TOP is set.
         let frame = Frame::decode(ty, &payload, |id| {
             if let Some(p) = local_pending.get(&id) {

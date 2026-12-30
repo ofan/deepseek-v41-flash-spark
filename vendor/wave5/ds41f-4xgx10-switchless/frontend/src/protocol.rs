@@ -26,6 +26,50 @@ pub const T_HELLO_ENGINE: u16 = 0x81;
 pub const T_TOKENS: u16 = 0x82;
 pub const T_DONE: u16 = 0x83;
 
+pub const T_FENCE: u16 = 0x08;
+pub const T_FENCE_ACK: u16 = 0x84;
+
+#[derive(Debug, Clone, Copy)]
+pub struct FenceAck {
+    pub token: u64, pub run_id: u64, pub kv_bytes: u64, pub receipt: u64,
+    pub state: u32, pub error: u32, pub rank_mask: u32, pub expected_ranks: u32,
+}
+
+pub fn fence_request(op: u32, token: u64, run: u64) -> Vec<u8> {
+    let mut b = Vec::with_capacity(32);
+    b.extend_from_slice(&24u32.to_le_bytes()); b.extend_from_slice(&T_FENCE.to_le_bytes());
+    b.extend_from_slice(&0u16.to_le_bytes()); b.extend_from_slice(&token.to_le_bytes());
+    b.extend_from_slice(&run.to_le_bytes()); b.extend_from_slice(&op.to_le_bytes());
+    b.extend_from_slice(&4u32.to_le_bytes()); b
+}
+
+pub fn fence_ack(p: &[u8], op: u32, token: u64, run: u64) -> Result<FenceAck, String> {
+    if !(1..=3).contains(&op) || (op != 2 && (token == 0 || run == 0)) {
+        return Err("invalid fence operation or identity".into());
+    }
+    if p.len() != 48 { return Err("invalid fence ack length".into()); }
+    let u64at = |n| u64::from_le_bytes(p[n..n+8].try_into().unwrap());
+    let u32at = |n| u32::from_le_bytes(p[n..n+4].try_into().unwrap());
+    let a = FenceAck { token: u64at(0), run_id: u64at(8), kv_bytes: u64at(16), receipt: u64at(24),
+        state: u32at(32), error: u32at(36), rank_mask: u32at(40), expected_ranks: u32at(44) };
+    if a.error != 0 || a.state > 3 || a.expected_ranks != 4 || a.rank_mask & !15 != 0 || a.run_id == 0
+        || (run != 0 && a.run_id != run) || (token != 0 && a.token != token)
+        || ((a.state == 0) != (a.token == 0)) || (a.state < 2 && (a.rank_mask != 0 || a.receipt != 0 || a.kv_bytes != 0)) {
+        return Err("fence ack error or mismatch".into());
+    }
+    if a.state == 2 {
+        let mut bytes = Vec::with_capacity(36);
+        bytes.extend_from_slice(&a.token.to_le_bytes()); bytes.extend_from_slice(&a.run_id.to_le_bytes());
+        bytes.extend_from_slice(&a.kv_bytes.to_le_bytes()); bytes.extend_from_slice(&a.state.to_le_bytes());
+        bytes.extend_from_slice(&a.rank_mask.to_le_bytes()); bytes.extend_from_slice(&a.expected_ranks.to_le_bytes());
+        let hash = bytes.into_iter().fold(1469598103934665603u64, |h, b| (h ^ b as u64).wrapping_mul(1099511628211));
+        if a.rank_mask != 15 || a.receipt != hash || a.token == 0 { return Err("invalid fence receipt".into()); }
+    }
+    if a.state == 3 && (a.receipt != 0 || a.kv_bytes != 0 || a.rank_mask != 15) { return Err("invalid cleared fence".into()); }
+    if (op == 1 && a.state != 2) || (op == 3 && a.state != 3) { return Err("unexpected fence state".into()); }
+    Ok(a)
+}
+
 /// Advisory lossless multi-token draft hint flag for `MSG_JUMP_FORWARD` (`0x05`).
 pub const JF_FLAG_DRAFT: u32 = 1;
 /// Maximum number of token IDs carried in a single `MSG_JUMP_FORWARD` frame (`1..=64`).
@@ -509,6 +553,9 @@ pub async fn read_frame_into<Rd: AsyncRead + Unpin>(rd: &mut Rd, buf: &mut Vec<u
     }
     let size = u32::from_le_bytes(h[..4].try_into().unwrap()) as usize;
     let ty = u16::from_le_bytes(h[4..6].try_into().unwrap());
+    if h[6] != 0 || h[7] != 0 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "nonzero frame reserved field"));
+    }
     if size > MAX_FRAME {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("frame of {size} bytes")));
     }
@@ -776,3 +823,6 @@ mod tests {
         assert!(Frame::decode(MSG_PREWARM, &pb[8..15], |_| 0).is_err());
     }
 }
+
+#[cfg(test)]
+mod d5_fence_tests;

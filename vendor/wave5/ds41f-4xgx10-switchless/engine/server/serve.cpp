@@ -46,6 +46,7 @@
 // whose store reused those files reads them back in (load_kept), and the front-end's session ids find
 // their sessions as before the stop.
 #include "common/drain.h"
+#include "server/fence_store.h"
 #include "grammar_gate.h"
 #include "dspark/dspark.h"
 #include "server/serve.h"
@@ -181,6 +182,8 @@ struct Frame {
 class Io {
  public:
   Io(const std::string& path, std::vector<char> hello) : path_(path), hello_(std::move(hello)) {
+    if (store_.failed) die("serve: unavailable or invalid D5 fence store");
+    closed_ = store_.current.state == fe::kFenceFenced;
     lfd_ = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
@@ -310,7 +313,94 @@ class Io {
     return out;
   }
 
+  // Only the scheduler calls this, between commands. A pending request is not
+  // an ACK. The reader owns the ingress cutoff, and stays responsive during
+  // the collective. No reader thread ever touches model or ring state.
+  template<class Sync> bool service_fence(bool idle, Sync sync) {
+    if (!closed_.load()) return false;
+    std::unique_lock<std::mutex> lock(fence_mu_);
+    if (sealed_ && !pending_) return true;
+    if (!pending_) return false;
+    auto finish = [&](uint32_t error) {
+      reply(pending_, error);
+      pending_.reset();
+    };
+    if (Clock::now() >= deadline_) { finish(fe::kFenceDrainTimeout); return false; }
+    if (!idle) return false;
+    { std::lock_guard<std::mutex> q(mu_); if (!ev_.empty()) return false; }
+    // With no live or queued requests, remaining advisory frames are stale.
+    // Serialize the last enqueue with sealing, then retire them on the owner.
+    sealed_ = true;
+    take_jump_forwards();
+    take_token_masks();
+    take_prewarms();
+    const auto d = wave5_drain::snapshot();
+    if (d.inbox || d.releases || d.reading || d.outbound || d.hints) return true;
+    const auto req = request_;
+    lock.unlock();
+    const auto a = sync(req);
+    lock.lock();
+    if (Clock::now() >= deadline_) finish(fe::kFenceDrainTimeout);
+    else if (!fe::fence_ack_matches(req, a)) finish(a.error ? a.error : uint32_t(fe::kFenceRankMissing));
+    else if (!store_.save(a)) finish(fe::kFencePersist);
+    else finish(fe::kFenceOk);
+    return true;
+  }
+
  private:
+  using Clock = std::chrono::steady_clock;
+  d5::Store store_;
+  std::atomic<bool> closed_{false};
+  std::mutex fence_mu_;
+  bool sealed_ = false;
+  std::set<uint64_t> used_tokens_;  // reject ABA within the same engine generation
+  ConnP pending_;
+  fe::FenceRequest request_{};
+  Clock::time_point deadline_;
+
+  void reply(const ConnP& c, uint32_t error) {
+    auto a = store_.current;
+    if (error) {
+      a = {0, a.run_id, 0, 0, fe::kFenceFenced, error, 0, fe::kFenceRanks};
+    }
+    send(c, Frame(fe::kFenceAck).add(&a).take());
+  }
+  void fence(const ConnP& c, const fe::FrameHeader& h, const std::vector<char>& p) {
+    std::lock_guard<std::mutex> lock(fence_mu_);
+    fe::FenceRequest r{};
+    if (h.reserved || !fe::decode_fence_request(p.data(), p.size(), &r)) return reply(c, fe::kFenceBadRequest);
+    if (!store_.verify()) {
+      if (store_.enabled) closed_ = true;
+      return reply(c, fe::kFencePersist);
+    }
+    const auto a = store_.current;
+    if (r.expect_run_id && r.expect_run_id != a.run_id) return reply(c, fe::kFenceRunMismatch);
+    if (r.op == fe::kFenceStatus)
+      return reply(c, r.token && r.token != a.token ? fe::kFenceStaleToken : fe::kFenceOk);
+    if (pending_) return reply(c, fe::kFenceBusy);
+    if (r.op == fe::kFenceClear) {
+      if (a.token != r.token || a.state != fe::kFenceAcked) return reply(c, fe::kFenceClearRefused);
+      if (!store_.save({a.token, a.run_id, 0, 0, fe::kFenceCleared, 0, a.rank_mask, fe::kFenceRanks}))
+        return reply(c, fe::kFencePersist);
+      sealed_ = false;
+      closed_ = false;
+      return reply(c, fe::kFenceOk);
+    }
+    if (closed_) {
+      if (a.token != r.token) return reply(c, fe::kFenceAlreadyFenced);
+      if (a.state == fe::kFenceAcked) return reply(c, fe::kFenceOk);
+    } else {
+      if (r.token == a.token || used_tokens_.count(r.token)) return reply(c, fe::kFenceStaleToken);
+      closed_ = true;
+      if (!store_.save({r.token, a.run_id, 0, 0, fe::kFenceFenced, 0, 0, fe::kFenceRanks}))
+        return reply(c, fe::kFencePersist);
+    }
+    pending_ = c;
+    used_tokens_.insert(r.token);
+    request_ = r;
+    deadline_ = Clock::now() + std::chrono::seconds(60);
+  }
+
   void push(Event&& e) {
     {
       std::lock_guard<std::mutex> l(mu_);
@@ -327,6 +417,30 @@ class Io {
     if (!read_all(c->fd, &h, sizeof h) || h.size > kMaxFrame) return false;
     std::vector<char> p(h.size);
     if (!p.empty() && !read_all(c->fd, p.data(), p.size())) return false;
+    if (h.type == fe::kFence) {
+      fence(c, h, p);
+      return true;
+    }
+    // Single reader: a submit either precedes ENTER, or sees the hold.
+    // Masks and cancellation must continue for work admitted before ENTER.
+    std::unique_lock<std::mutex> gate(fence_mu_, std::defer_lock);
+    if (closed_) {
+      gate.lock();
+      if (h.type == fe::kSubmit) {
+        fe::SubmitHeader sub{};
+        if (p.size() < sizeof sub) return false;
+        std::memcpy(&sub, p.data(), sizeof sub);
+        constexpr char msg[] = "ingress fenced";
+        fe::DoneHeader done{};
+        done.req_id = sub.req_id;
+        done.reason = fe::kError;
+        done.error_len = sizeof msg - 1;
+        send(c, Frame(fe::kDone).add(&done).add(msg, done.error_len).take());
+        return true;
+      }
+      if (h.type == fe::kRelease || h.type == fe::kPrewarm ||
+          (sealed_ && (h.type == fe::kTokenMask || h.type == fe::kJumpForward))) return true;
+    }
     if (h.type == fe::kHello) {
       fe::HelloFe hi;
       if (p.size() < sizeof hi) return false;
@@ -859,6 +973,24 @@ class Server {
     const BatchPrefillOpts& bp = batch_prefill_opts();
     uint64_t coalesced_req = 0;
     while (!g_stop) {
+      const bool idle = ready_.empty() && held_.empty() && wait_.empty() && rot_.empty() && flying_.empty() && later_.empty();
+      if (io_.service_fence(idle, [&](const fe::FenceRequest& req) {
+            Cmd c{};
+            c.op = kCmdFence;
+            static_assert(sizeof c.tokens >= sizeof req);
+            std::memcpy(c.tokens, &req, sizeof req);
+            wd_.arm("D5 fence");
+            bcast(ring_, c);
+            const auto a = fence_sync(m_, ring_, 0, c);
+            wd_.started = 0;
+            return a;
+          })) {
+        observe_scheduler();
+        wave5_drain::update([](auto& d) { d.busy = 0; });
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        wave5_drain::update([](auto& d) { d.busy = 1; });
+        continue;
+      }
       sweep();
       apply_pending_token_masks();
       if (ready_.empty() && rot_.empty()) drain_prewarms();

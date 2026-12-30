@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "comm/ring.h"
+#include "common/fence.h"
 #include "model/model.h"
 
 namespace srv {
@@ -82,6 +83,7 @@ enum : int32_t {
   kCmdBatchPrefill = 22,  // Wave 7B-1: packed multi-session prefill (Model::prefill_batch)
   kCmdMemCheck = 23,      // Wave 3C: all-rank MemAvailable headroom probe + spill page-cache drop
   kCmdJumpForward = 24,   // Wave 5 Phase H: broadcast validated fe::kJumpForward span (tokens[0..n-1]) to all ranks
+  kCmdFence = 26,         // FenceRequest in tokens[], no state ops
   kCmdTokenMask = 25,     // Wave 5 Track N: broadcast 4040-word vocab grammar bitset (0x06) to all TP ranks
 };
 enum : uint32_t { kPfSample = 1, kPfCed = 2 };  // kPfCed: a CED chunk (Model::prefill's ced, docs/ced.md)
@@ -147,6 +149,7 @@ int peek_jump_forward(int slot, int32_t* out, int max_draft, int32_t cur_pos = -
 bool consume_jump_forward(int slot, int32_t emitted_tok, int32_t new_pos = -1);
 
 Cmd bcast(comm::Ring& ring, const Cmd& mine);
+fe::FenceAck fence_sync(model::Model& m, comm::Ring& ring, int rank, const Cmd& c);
 // c's state operations, on every rank before c's own work, with the sessions c uses pinned in the
 // store until the next command: its operations', its handle and the slots' (model.h state_pin)
 void apply_ops(model::Model& m, const Cmd& c);

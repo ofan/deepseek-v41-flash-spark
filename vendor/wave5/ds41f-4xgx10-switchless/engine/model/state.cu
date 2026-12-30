@@ -3,6 +3,7 @@
 // once: whatever reads it later is queued after whatever wrote it before. Blocks come from the pool
 // reserved at startup (state.h), so taking a snapshot inside the decode loop costs no allocation.
 #include "model/state.h"
+#include "common/drain.h"
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -869,5 +870,14 @@ Model::StateInfo Model::state_info(int h) const {
 }
 size_t Model::state_bytes() const { return d_->store_s ? d_->store_s->bytes : 0; }
 void Model::drain() { d_->drain(); }
+bool Model::fence_kv() {
+  if (wave5_drain::snapshot().peer) return false;
+  if (d_->store_s && d_->store_s->disk) {
+    d_->store_s->disk->flush(d_->st);
+    d_->store_s->disk->sync();  // waits through the writer sequence and fdatasync
+  }
+  const auto d = wave5_drain::snapshot();
+  return !d.peer && !d.writes && !d.reads && !d.syncs && !d.write_errors;
+}
 
 }  // namespace model
