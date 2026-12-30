@@ -1331,11 +1331,14 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
   for (;;) {
     wave5_drain::update([](auto& d) { d.busy = 0; });
     const Cmd c = bcast(ring, Cmd{});
+    wave5_drain::unbind();  // even STOP or a second barrier invalidates the previous witness
     wave5_drain::update([](auto& d) { d.busy = 1; });
     if (c.op == kCmdStop) break;
     if (c.op == kCmdFence) {
       wd.arm("D5 fence");
-      (void)fence_sync(m, ring, rank, c);
+      const auto ack = fence_sync(m, ring, rank, c);
+      if (ack.state == fe::kFenceAcked && !ack.error && ack.rank_mask == 15)
+        wave5_drain::bind_barrier(ack.run_id, ack.receipt);
       wd.started = 0;
       continue;
     }

@@ -56,3 +56,41 @@ and `python3 tests/test_wave5_fence.py --interop` (also needs locked offline
 Cargo dependencies). The latter runs the real Rust admin socket and engine
 client against the C++ reader. The TP witnesses in both are simulated, not
 physical GPU, disk durability or session restoration proof.
+
+## Sealed rank observations (D6, diagnostic only)
+
+`wave5_interval_v1` is a rank-local observation, **not a stop permit**.
+The ordinary five-second `wave5_drain_v1` record remains unchanged. After
+successful D5 collection, each follower binds to the run and receipt until
+its next command. Rank 0 also requires persistence and a live owner. Clear,
+owner loss or replacement revokes the rank-0 series. Sampling ends after
+120 seconds; expiry does not release the durable fence. Re-reading a saved
+ACK does not restart a series.
+
+* Match all four records to the current D5 run and receipt, boot, unit
+  invocation, process and rank. Treat all integer fields as exact. Never
+  compare absolute host monotonic timestamps across machines. Bound the age
+  of each observation independently, including collection and delivery delay.
+* `work_generation` changes with every instrumented scheduler, reader,
+  writer, hint and spill state update, including short work finished between
+  polls. Rejected frames and status reads count too. Read D5 status **before**
+  collecting a quiet interval. Never interpolate missing samples. Expiry,
+  overflow, changed identity or generation, any busy gauge, peer tier, write
+  error, or uncertain coverage disqualifies that interval.
+* Normal sends may be unsignaled. An empty CQ is not proof of quiescence.
+  `DSGB10_DRAIN_TRACK_CQ=1` at process startup on the direct ring requests
+  a completion for every chain tail, counting from before the first post
+  through successful retirement. This changes signaling and can cost
+  throughput. Disabled, relay, or stale proxy-thread heartbeat (500 ms)
+  means `rdma_known=0 rdma_chains=unknown`, never a measured zero. Counts
+  describe **outgoing chains**, not individual packets or other processes.
+  All four senders and an independent live transport check are required.
+* The 250 ms reporter is not a scheduler heartbeat. It cannot prove external
+  vision, frontend leases, proxy admission or retries, direct ingress,
+  operator-lane isolation, or lock ownership. Require separate continuous
+  observations for those and a fresh, generation-checked stop under the same
+  exclusive lock. Do not infer any missing metric from `busy=0`.
+
+Run `WAVE5_INTERVAL_LONG=1 python3 -B tests/test_wave5_interval.py` for the
+host reader, lifecycle, completion-accounting and cadence tests. They use
+simulated TP witnesses, not physical CUDA or verbs completions.

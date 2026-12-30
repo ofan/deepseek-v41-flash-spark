@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "common/check.h"
+#include "common/drain.h"
 
 #define CU_CHECK(x)                                                         \
   do {                                                                      \
@@ -447,6 +448,7 @@ struct Ring::Impl {
   uint8_t* base = nullptr;
   Link to_next[kDomains], to_prev[kDomains];
   Link to_opp[kDomains];  // direct mode only: straight to the opposite rank
+  bool track_chains = false;  // owned exclusively by the proxy thread
   bool direct = false;
   bool merge = false;
   bool ring_opp = false;  // DSGB10_RING_DIRECT=3: opposite rank via per-domain hairpinned ring transit
@@ -783,6 +785,7 @@ int Ring::Impl::poll(Link& l) {
   ibv_wc wc[16];
   int n = ibv_poll_cq(l.cq, 16, wc);
   if (n < 0) die("comm: poll_cq failed");
+  if (track_chains && n > l.pending_cqe) die("comm: unexpected send completion");
   if (n > 0) l.pending_cqe = l.pending_cqe > n ? l.pending_cqe - n : 0;
   for (int i = 0; i < n; i++) {
     if (wc[i].status != IBV_WC_SUCCESS)
@@ -796,12 +799,20 @@ int Ring::Impl::poll(Link& l) {
       if (++P.cqes == P.chains) P.sent_ns = now_ns();
     }
   }
+  if (track_chains && n) wave5_drain::transport_complete(n);
   return n;
 }
 
 // Posts a chain of work requests; signals its last one if the queue has gone 256 without a
 // completion (or the caller already asked for one).
 bool Ring::Impl::post_chain(Link& l, ibv_send_wr* wrs, int n) {
+  if (track_chains) {
+    if (n <= 0) die("comm: empty send chain");
+    for (int i = 0; i + 1 < n; ++i)
+      if (wrs[i].send_flags & IBV_SEND_SIGNALED) die("comm: signaled nonterminal WR");
+    wrs[n - 1].send_flags |= IBV_SEND_SIGNALED;
+    wave5_drain::transport_post();
+  }
   l.unsignaled += n;
   bool sig = (wrs[n - 1].send_flags & IBV_SEND_SIGNALED) != 0;
   if (sig) {
@@ -1172,6 +1183,11 @@ void Ring::Impl::loopback_loop() {
 // is done with that buffer. The thread spins while there is traffic; after opt.idle_backoff_ms
 // without any, it backs off in 3 tiers via ring_idle_sleep_us (checked every 1024 rounds, off the hot path).
 void Ring::Impl::proxy_loop() {
+  // Opt-in diagnostic profile only; do not alter normal signaling, relay
+  // semantics, WR ids, or statistics. Must be enabled from the first post.
+  const char* track = std::getenv("DSGB10_DRAIN_TRACK_CQ");
+  track_chains = direct && track && std::strcmp(track, "1") == 0;
+  if (track_chains) wave5_drain::transport_open();
   const uint64_t backoff_ns = (uint64_t)opt.idle_backoff_ms * 1000000ull;
   uint64_t last_work = now_ns();
   unsigned rounds = 0;
@@ -1235,6 +1251,8 @@ void Ring::Impl::proxy_loop() {
         if (poll(to_prev[d])) worked = true;
         if (direct && poll(to_opp[d])) worked = true;
       }
+      if (track_chains)
+        wave5_drain::proxy_heartbeat_ns.store(wave5_drain::monotonic_ns(), std::memory_order_release);
       if (backoff_ns) {
         const uint64_t t = now_ns();
         if (worked) {
@@ -1262,6 +1280,7 @@ void Ring::Impl::proxy_loop() {
       if (got == kNumWait) next_arrival++;
     }
   }
+  if (track_chains) wave5_drain::transport_close();
   if (stats_s && stat_n != stat_printed_n) stat_print();
 }
 

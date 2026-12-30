@@ -137,7 +137,10 @@ struct Conn {
   explicit Conn(int f) : fd(f) {}
   ~Conn() { close(fd); }
   void kill() {
-    if (!dead.exchange(true)) shutdown(fd, SHUT_RDWR);
+    if (!dead.exchange(true)) {
+      wave5_drain::unbind();
+      shutdown(fd, SHUT_RDWR);
+    }
   }
 };
 using ConnP = std::shared_ptr<Conn>;
@@ -205,6 +208,7 @@ class Io {
     });
   }
   ~Io() {
+    wave5_drain::unbind();
     stop_ = true;
     wcv_.notify_all();
     rd_.join();
@@ -337,13 +341,17 @@ class Io {
     const auto d = wave5_drain::snapshot();
     if (d.inbox || d.releases || d.reading || d.outbound || d.hints) return true;
     const auto req = request_;
+    wave5_drain::update([](auto& d) { d.busy = 1; });
     lock.unlock();
     const auto a = sync(req);
     lock.lock();
     if (Clock::now() >= deadline_) finish(fe::kFenceDrainTimeout);
     else if (!fe::fence_ack_matches(req, a)) finish(a.error ? a.error : uint32_t(fe::kFenceRankMissing));
     else if (!store_.save(a)) finish(fe::kFencePersist);
-    else finish(fe::kFenceOk);
+    else {
+      wave5_drain::bind_barrier(a.run_id, a.receipt, &pending_->dead);
+      finish(fe::kFenceOk);
+    }
     return true;
   }
 
@@ -370,6 +378,7 @@ class Io {
     fe::FenceRequest r{};
     if (h.reserved || !fe::decode_fence_request(p.data(), p.size(), &r)) return reply(c, fe::kFenceBadRequest);
     if (!store_.verify()) {
+      wave5_drain::unbind();
       if (store_.enabled) closed_ = true;
       return reply(c, fe::kFencePersist);
     }
@@ -380,6 +389,7 @@ class Io {
     if (pending_) return reply(c, fe::kFenceBusy);
     if (r.op == fe::kFenceClear) {
       if (a.token != r.token || a.state != fe::kFenceAcked) return reply(c, fe::kFenceClearRefused);
+      wave5_drain::unbind();
       if (!store_.save({a.token, a.run_id, 0, 0, fe::kFenceCleared, 0, a.rank_mask, fe::kFenceRanks}))
         return reply(c, fe::kFencePersist);
       sealed_ = false;
@@ -395,6 +405,7 @@ class Io {
       if (!store_.save({r.token, a.run_id, 0, 0, fe::kFenceFenced, 0, 0, fe::kFenceRanks}))
         return reply(c, fe::kFencePersist);
     }
+    wave5_drain::unbind();
     pending_ = c;
     used_tokens_.insert(r.token);
     request_ = r;
@@ -594,6 +605,7 @@ class Io {
       }
     }
     if (cur) cur->kill();
+    wave5_drain::unbind();
   }
 
   void writer() {
@@ -972,6 +984,7 @@ class Server {
   void loop() {
     const BatchPrefillOpts& bp = batch_prefill_opts();
     uint64_t coalesced_req = 0;
+    bool parked = false;
     while (!g_stop) {
       const bool idle = ready_.empty() && held_.empty() && wait_.empty() && rot_.empty() && flying_.empty() && later_.empty();
       if (io_.service_fence(idle, [&](const fe::FenceRequest& req) {
@@ -985,11 +998,19 @@ class Server {
             wd_.started = 0;
             return a;
           })) {
-        observe_scheduler();
-        wave5_drain::update([](auto& d) { d.busy = 0; });
+        // Only the sealed sleep is control-only. Do not create artificial
+        // work transitions on each 50 ms wakeup. All frame I/O still counts.
+        if (!parked || wave5_drain::snapshot().busy) {
+          observe_scheduler();
+          wave5_drain::update([](auto& d) { d.busy = 0; });
+          parked = true;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        wave5_drain::update([](auto& d) { d.busy = 1; });
         continue;
+      }
+      if (parked) {
+        wave5_drain::update([](auto& d) { d.busy = 1; });
+        parked = false;
       }
       sweep();
       apply_pending_token_masks();
