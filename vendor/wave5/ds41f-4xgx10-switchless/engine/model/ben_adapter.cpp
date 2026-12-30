@@ -34,9 +34,13 @@ bool ben_enabled() {
   return true;
 }
 void check_ben_cache(const std::string& tag, double disk, double keep) {
-  const bool reserved = tag == "ben-afcf9059";
-  require(ben_enabled() ? reserved && disk == 0 && keep == 0 : !reserved,
-          "BF16 adapter alone requires --disk-tag ben-afcf9059 --disk-gib 0 --keep-gib 0");
+  // Production spill is private to this adapter, never a retained KV source.
+  // Keep the original diskless qualification namespace strictly diskless.
+  const bool trial = tag == "ben-afcf9059";
+  const bool live = tag == "ben-afcf9059-prod";
+  require(ben_enabled() ? keep == 0 && ((trial && disk == 0) || (live && disk == 234))
+                        : !trial && !live,
+          "BF16 adapter requires its isolated trial (0 GiB) or prod (234 GiB) tag and zero keep");
 }
 void check_ben_modes(const int (&modes)[4]) {
   for (int m : modes) require(m == modes[0] && (m == 0 || m == 1), "mixed TP4 BF16 adapter modes");

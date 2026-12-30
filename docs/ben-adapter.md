@@ -1,6 +1,6 @@
 # Wave 5: isolated BF16 attention adapter
 
-This is a trial path in `vendor/wave5`, not an option in the legacy package launcher.
+This is a pinned adapter path in `vendor/wave5`, not an option in the legacy package launcher.
 Use only [spellbreak/DeepSeek-V4.1-Flash-1214-uncensored](https://huggingface.co/spellbreak/DeepSeek-V4.1-Flash-1214-uncensored/tree/afcf905916fad4c5d1562438c862ba06a68af461)
 (formerly benthecarman) on stock 1214 TP4 packs. Obtain the pinned revision's
 `lora/adapter_model.safetensors` and `LICENSE` separately. No weights are bundled.
@@ -18,6 +18,13 @@ Use a private socket and isolated store, with `--disk-tag ben-afcf9059 --disk-gi
 stock sessions. Do not connect the production frontend to the trial. Leave the
 normal 4 GiB availability floor in force. A restart requires an independently
 verified drain. Do not use this trial configuration as a production SSD profile.
+
+For live serving use a fresh private directory per rank and the distinct
+`--disk-tag ben-afcf9059-prod --disk-gib 234 --keep-gib 0` profile. This permits
+SSD spill in the current generation only. Do not share the directory with stock
+or the trial. Require matched D5 ranks and frontend, private D5 state on rank 0,
+peer RAM disabled, and all four adapter digests before admitting requests.
+Replay client history; never import retained KV from different weights.
 
 The rank loader validates each shard, adds the rank-32 FP32 factors at scale 1 to
 the dequantized weights, rounds to BF16 and verifies the complete local L2 digest
