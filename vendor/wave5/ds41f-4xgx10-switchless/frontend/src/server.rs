@@ -16,7 +16,7 @@ use crate::engine::{EngineClient, Event as EngineEvent};
 use crate::fsm_grammar::{
     format_repair_instruction, repair_json_against_schema, CompiledSchema, JsonSchemaFsm, MaskMode, VocabMaskIndex,
 };
-use crate::gate::{Gate, Pass, Refused, RETRY_AFTER_S};
+use crate::gate::{Gate, Pass, Preparation, Refused, RETRY_AFTER_S};
 use crate::guard::{LoopGuard, StopMatcher, LINE_WINDOW_TOKENS};
 use crate::loop_breaker::{LoopBreakReason, ThinkLoopBreaker};
 use crate::protocol::{DoneReason, Submit, FLAG_KEEP, FLAG_LOGPROBS, FLAG_SEED, JF_MAX_TOKENS};
@@ -4081,7 +4081,7 @@ async fn run_deepconf_mode(
 
 /// SSE streaming endpoint wrapper for opt-in DeepConf virtual models: emits SSE keep-alive comments
 /// while `K` chains race/prune/converge, then streams the winning completion cleanly with `[DONE]`.
-fn stream_deepconf(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>, mode: DeepConfMode) -> Response {
+fn stream_deepconf(app: Arc<App>, p: Prepared, req: Value, pass: Result<Pass, Preparation>, mode: DeepConfMode) -> Response {
     let (tx, rx) = mpsc::channel::<Event>(256);
     tokio::spawn(async move {
         let last = |e: ApiError| {
@@ -4092,8 +4092,8 @@ fn stream_deepconf(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>, m
             }
         };
         let pass = match pass {
-            Some(pass) => pass,
-            None => {
+            Ok(pass) => pass,
+            Err(_preparation) => {
                 let why = if app.gate.held() { "the ring is lent to a development job" } else { "the engine is not connected" };
                 let note = format!("waiting for the engine ({why}), up to {} s", app.gate.hold_limit().as_secs());
                 if tx.send(Event::default().comment(note)).await.is_err() {
@@ -4328,6 +4328,14 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
         }
         _ => return bad_request("model must be a non-empty string"),
     }
+    let preparation = match app.gate.prepare() {
+        Ok(lease) => lease,
+        Err(r) => {
+            let mut resp = refused(r).response();
+            resp.headers_mut().insert("retry-after", RETRY_AFTER_S.into());
+            return resp;
+        }
+    };
     if let Err(e) = crate::video::expand(&mut req, app.cfg.vision_addr.as_deref()).await {
         return if e.starts_with("cannot read") { bad_request(e) } else { error(StatusCode::SERVICE_UNAVAILABLE, "server_error", e) };
     }
@@ -4355,12 +4363,12 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
     };
     if p.stream && !app.gate.open(app.engine.is_connected()) {
         if let Some(mode) = deepconf_mode {
-            return stream_deepconf(app, p, req, None, mode);
+            return stream_deepconf(app, p, req, Err(preparation), mode);
         }
-        return stream(app, p, req, None);
+        return stream(app, p, req, Err(preparation));
     }
     let pass = match app.gate.enter(&app.engine).await {
-        Ok(pass) => pass,
+        Ok(pass) => { drop(preparation); pass },
         Err(r) => {
             let mut resp = refused(r).response();
             resp.headers_mut().insert("retry-after", RETRY_AFTER_S.into());
@@ -4369,7 +4377,7 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
     };
     if let Some(mode) = deepconf_mode {
         if p.stream {
-            return stream_deepconf(app, p, req, Some(pass), mode);
+            return stream_deepconf(app, p, req, Ok(pass), mode);
         }
         let decision = match run_deepconf_mode(&app, &p, &req, pass, mode).await {
             Ok(d) => d,
@@ -4405,7 +4413,7 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
         return (StatusCode::OK, [("content-type", "application/json")], body.to_string()).into_response();
     }
     if p.stream {
-        return stream(app, p, req, Some(pass));
+        return stream(app, p, req, Ok(pass));
     }
     let mut gen = match start(&app, &mut p, pass).await {
         Ok(g) => g,
@@ -4498,7 +4506,7 @@ fn dump(app: &App, req: &Value, _p: &Prepared, gen: &Gen) {
 /// A streamed answer. Without a pass it waits at the gate first: the stream starts at once with a
 /// comment saying why, and a refusal (the hold limit, a shutdown) is its error event. Any stream gets
 /// a comment after KEEP_ALIVE without an event (waiting at the gate, or for a long prefill).
-fn stream(app: Arc<App>, mut p: Prepared, req: Value, pass: Option<Pass>) -> Response {
+fn stream(app: Arc<App>, mut p: Prepared, req: Value, pass: Result<Pass, Preparation>) -> Response {
     let (tx, rx) = mpsc::channel::<Event>(256);
     tokio::spawn(async move {
         let last = |e: ApiError| {
@@ -4509,8 +4517,8 @@ fn stream(app: Arc<App>, mut p: Prepared, req: Value, pass: Option<Pass>) -> Res
             }
         };
         let pass = match pass {
-            Some(pass) => pass,
-            None => {
+            Ok(pass) => pass,
+            Err(_preparation) => {
                 let why = if app.gate.held() { "the ring is lent to a development job" } else { "the engine is not connected" };
                 let note = format!("waiting for the engine ({why}), up to {} s", app.gate.hold_limit().as_secs());
                 if tx.send(Event::default().comment(note)).await.is_err() {
@@ -4993,6 +5001,14 @@ async fn anthropic_messages(State(app): State<Arc<App>>, headers: HeaderMap, bod
         Ok(v) => v,
         Err(e) => return bad_request(e),
     };
+    let preparation = match app.gate.prepare() {
+        Ok(lease) => lease,
+        Err(r) => {
+            let mut resp = refused(r).response();
+            resp.headers_mut().insert("retry-after", RETRY_AFTER_S.into());
+            return resp;
+        }
+    };
     if let Err(e) = crate::video::expand(&mut oai_req, app.cfg.vision_addr.as_deref()).await {
         return if e.starts_with("cannot read") { bad_request(e) } else { error(StatusCode::SERVICE_UNAVAILABLE, "server_error", e) };
     }
@@ -5005,7 +5021,7 @@ async fn anthropic_messages(State(app): State<Arc<App>>, headers: HeaderMap, bod
     }
     let req_dump = if app.cfg.dump_dir.is_some() { oai_req } else { Value::Null };
     let pass = match app.gate.enter(&app.engine).await {
-        Ok(pass) => pass,
+        Ok(pass) => { drop(preparation); pass },
         Err(r) => {
             let mut resp = refused(r).response();
             resp.headers_mut().insert("retry-after", RETRY_AFTER_S.into());

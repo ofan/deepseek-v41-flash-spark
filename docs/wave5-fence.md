@@ -94,3 +94,41 @@ ACK does not restart a series.
 Run `WAVE5_INTERVAL_LONG=1 python3 -B tests/test_wave5_interval.py` for the
 host reader, lifecycle, completion-accounting and cadence tests. They use
 simulated TP witnesses, not physical CUDA or verbs completions.
+
+### Frontend, encoder and controller observations
+
+The frontend `drain-status` admin command is local: it does not send a
+rank command. Require a stable nonzero generation, the same frontend process,
+`fence_hold 1 closing 0 engine 1 preparing 0 in_flight 0 waiting 0`. Preparation
+starts before video expansion and transfers to the gate pass without an
+unobserved handoff, including a deferred stream. Counts can overlap. This is
+not an inventory of partly read HTTP bodies, encoder threads or sessions.
+
+For diagnostic encoder builds only, take the CPU-first encoder pinned in
+`vendor/wave5/vision-runtime/README.md` (SHA-256 `010d0a45bf41272b990462f704722c6a8932948e4a0a836b63bd961f8fd8fbee`).
+On a private staging copy named `vision_encoder.py`, apply the additional
+`vision-d6.patch` with `patch --fuzz=0 -p1`, verify SHA-256
+`5a970f905b14d133f4c48d7b5f37b620a4a93023bb566848c77f4b0176385156`
+and pin this digest for the unchanged guard. Mount the matching pinned
+`vision_drain.py` (SHA-256 `d7f6c572cd7acc17103202aced5cedb888b56cb82659bacb4be2b7ccbdd4ac22`) read-only beside that script. Keep preload, no idle unload,
+CUDA, loopback, and the 4 GiB floor. A connection stays active until server
+cleanup **and** device synchronization, even if the client has disconnected.
+This adds synchronization and is not the normal performance profile. A zero
+generation or stale/missing reporter invalidates observation. The connection
+counter cannot rule out pending accepts: independent ingress isolation and
+transport checks remain mandatory.
+
+`scripts/d6_observation.py` checks an already authenticated eight-source
+subseries. Pin process identities independently (use the encoder's container
+PID and verify container identity separately). Each round is `(serial, sent_ns,
+received_ns, ranks, proxies, frontend, vision)` in controller monotonic time,
+starting at serial 0. Rank and encoder samples are `(Process, host_now_ns,
+record)` with host time captured after reading the record on the source clock;
+frontend is `(Process, record)` and replicas are `(pod_uid, snapshot)` freshly
+queried within that round. Strip only the record terminator. Reject duplicate
+JSON keys at ingestion. Never reuse earlier snapshots. Treat any exception as
+invalid. Success is deliberately `complete=False`, **not** a C43 frame. It
+cannot establish external lock, lease, ingress, transport or policy coverage.
+
+Run `python3 -B tests/test_d6_observation.py` and `python3 -B tests/test_d6_vision.py`
+on a host with loopback; neither exercises physical GPUs.

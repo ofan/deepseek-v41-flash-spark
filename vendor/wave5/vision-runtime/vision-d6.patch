@@ -1,0 +1,20 @@
+--- a/vision_encoder.py
++++ b/vision_encoder.py
+@@ -359,3 +359,6 @@
+-class S(socketserver.ThreadingMixIn, socketserver.TCPServer):
++from vision_drain import ObservedConnections
++
++
++class S(ObservedConnections, socketserver.ThreadingMixIn, socketserver.TCPServer):
+     # At most 16 in-flight image requests, each bounded at ingress and serialized on the GPU.
+     admission = threading.BoundedSemaphore(16)
+@@ -404,5 +407,9 @@
+         if os.environ.get("VISION_PRELOAD", "0") == "1":
+             load()
++        if a.device != "cuda" or a.idle_unload_s != 0 or _model is None:
++            raise RuntimeError("diagnostic vision requires resident preloaded CUDA weights")
++        srv.observe_connections(lambda: torch.cuda.synchronize(0))
+         srv.server_activate()
++        threading.Thread(target=srv.report_connections, daemon=True).start()
+         threading.Thread(target=unloader, daemon=True).start()
+         log(f"listening on {a.host}:{a.port}")

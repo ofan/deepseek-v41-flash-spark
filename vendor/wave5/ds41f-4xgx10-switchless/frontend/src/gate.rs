@@ -26,6 +26,9 @@ struct State {
     /// the server is shutting down: waiting requests are answered at once
     closing: bool,
     fence_hold: bool,
+    // Includes pre-admission video RPCs and streams not yet polled by Tokio.
+    preparing: u32,
+    generation: u64,
     in_flight: u32,
     waiting: u32,
     /// the last request's arrival, start or end, whether it passed or not
@@ -33,6 +36,28 @@ struct State {
     /// since the start: requests that waited and passed, and those answered 503
     passed: u64,
     refused: u64,
+}
+
+impl State {
+    fn transition(&mut self) {
+        // A wrapped generation must never look idle again.
+        if self.generation != 0 {
+            self.generation = self.generation.checked_add(1).unwrap_or(0);
+        }
+    }
+}
+
+/// Own this across preparation, including any video RPC, until a Pass exists.
+/// The two leases may overlap but there must never be a gap between them.
+pub(crate) struct Preparation(Arc<Gate>);
+
+impl Drop for Preparation {
+    fn drop(&mut self) {
+        let mut s = self.0.st.lock().unwrap();
+        s.preparing -= 1;
+        s.transition();
+        s.last = Instant::now();
+    }
 }
 
 pub struct Gate {
@@ -51,6 +76,7 @@ impl Drop for Pass {
     fn drop(&mut self) {
         let mut s = self.gate.st.lock().unwrap();
         s.in_flight -= 1;
+        s.transition();
         s.last = Instant::now();
     }
 }
@@ -67,6 +93,7 @@ impl Drop for Waiting {
             // a request that waited and left (refused, or its client gone) was activity too
             let mut s = self.gate.st.lock().unwrap();
             s.waiting -= 1;
+            s.transition();
             s.last = Instant::now();
         }
     }
@@ -84,11 +111,21 @@ pub enum Refused {
 impl Gate {
     pub fn new(hold: Duration) -> Arc<Gate> {
         Arc::new(Gate {
-            st: Mutex::new(State { held: None, closing: false, fence_hold: false, in_flight: 0, waiting: 0, last: Instant::now(), passed: 0, refused: 0 }),
+            st: Mutex::new(State { held: None, closing: false, fence_hold: false, preparing: 0, generation: 1, in_flight: 0, waiting: 0, last: Instant::now(), passed: 0, refused: 0 }),
             hold,
             notify: Notify::new(),
             fence_command_lock: tokio::sync::Mutex::new(()),
         })
+    }
+
+    pub(crate) fn prepare(self: &Arc<Self>) -> Result<Preparation, Refused> {
+        let mut s = self.st.lock().unwrap();
+        if s.closing { return Err(Refused::Closing); }
+        if s.fence_hold { return Err(Refused::Held(Duration::ZERO)); }
+        s.preparing += 1;
+        s.transition();
+        s.last = Instant::now();
+        Ok(Preparation(self.clone()))
     }
 
     pub fn hold_limit(&self) -> Duration {
@@ -110,6 +147,7 @@ impl Gate {
             if s.fence_hold { return Err(Refused::Held(Duration::ZERO)); }
             if s.held.is_none() && connected() {
                 s.in_flight += 1;
+                s.transition();
                 s.last = Instant::now();
                 return Ok(Pass { gate: self.clone() });
             }
@@ -126,10 +164,12 @@ impl Gate {
                 if s.fence_hold { return Err(Refused::Held(Duration::ZERO)); }
                 if s.held.is_none() && connected() {
                     s.in_flight += 1;
+                    s.transition();
                     s.last = Instant::now();
                     if w.counted {
                         w.counted = false;
                         s.waiting -= 1;
+                        s.transition();
                         s.passed += 1;
                     }
                     return Ok(Pass { gate: self.clone() });
@@ -143,6 +183,7 @@ impl Gate {
                     // engine came back let the ring be lent again at once
                     w.counted = true;
                     s.waiting += 1;
+                    s.transition();
                     s.last = Instant::now();
                 }
             }
@@ -159,10 +200,11 @@ impl Gate {
         if s.held.is_some() {
             return Ok(());
         }
-        if s.in_flight > 0 || s.waiting > 0 || s.last.elapsed() < idle {
+        if s.preparing > 0 || s.in_flight > 0 || s.waiting > 0 || s.last.elapsed() < idle {
             return Err(format!("busy: in_flight {} waiting {} idle_s {}", s.in_flight, s.waiting, s.last.elapsed().as_secs()));
         }
         s.held = Some(Instant::now());
+        s.transition();
         eprintln!("gate: holding requests (the ring is lent; no request for {} s)", s.last.elapsed().as_secs());
         Ok(())
     }
@@ -170,6 +212,7 @@ impl Gate {
     pub fn release(&self) {
         let mut s = self.st.lock().unwrap();
         if let Some(t) = s.held.take() {
+            s.transition();
             eprintln!("gate: released after {} s; {} requests waiting", t.elapsed().as_secs(), s.waiting);
             self.notify.notify_waiters();
         }
@@ -177,7 +220,10 @@ impl Gate {
 
     /// Shutting down: waiting and new requests are answered at once.
     pub fn close(&self) {
-        self.st.lock().unwrap().closing = true;
+        let mut s = self.st.lock().unwrap();
+        s.closing = true;
+        s.transition();
+        drop(s);
         self.notify.notify_waiters();
     }
 
@@ -225,15 +271,19 @@ impl Gate {
         // sending ENTER, so ordinary hold/release cannot bypass a failed drain.
         if op != 2 {
             let mut s = self.st.lock().unwrap();
-            if s.closing || s.in_flight != 0 || s.waiting != 0 {
-                return format!("error: busy in_flight {} waiting {}", s.in_flight, s.waiting);
+            if s.closing || s.preparing != 0 || s.in_flight != 0 || s.waiting != 0 {
+                return format!("error: busy in_flight {} waiting {} preparing {}", s.in_flight, s.waiting, s.preparing);
             }
             s.fence_hold = true;
+            s.transition();
         }
         match engine.fence(op, token, run).await {
             Ok(a) => {
                 if op == 3 {
-                    self.st.lock().unwrap().fence_hold = false;
+                    let mut s = self.st.lock().unwrap();
+                    s.fence_hold = false;
+                    s.transition();
+                    drop(s);
                     self.notify.notify_waiters();
                 }
                 let s = self.st.lock().unwrap();
@@ -250,6 +300,13 @@ impl Gate {
         let w: Vec<&str> = line.split_whitespace().collect();
         match w[..] {
             ["status"] => self.status(connected),
+            // Local only: unlike fence-status this never wakes the rank reader.
+            ["drain-status"] => {
+                let s = self.st.lock().unwrap();
+                format!("wave5_front_v1 pid {} generation {} fence_hold {} closing {} engine {} preparing {} in_flight {} waiting {}",
+                    std::process::id(), s.generation, s.fence_hold as u8, s.closing as u8, connected as u8,
+                    s.preparing, s.in_flight, s.waiting)
+            }
             ["hold", n] => match n.parse::<u64>() {
                 Ok(n) => self.hold(Duration::from_secs(n)).map_or_else(|e| e, |()| "ok".into()),
                 Err(_) => "error: hold IDLE_S (seconds)".into(),
@@ -300,6 +357,44 @@ pub async fn admin(gate: Arc<Gate>, engine: EngineClient, path: PathBuf) -> std:
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn preparation_covers_video_and_delayed_stream_handoff() {
+        let g = Gate::new(Duration::from_secs(5));
+        let read = || g.command("drain-status", true);
+        let before = read();
+        let prep = g.prepare().unwrap();
+        assert!(read().ends_with("preparing 1 in_flight 0 waiting 0"));
+        assert!(g.hold(Duration::ZERO).is_err());
+        let pass = g.enter_when(|| true).await.unwrap();
+        assert!(read().ends_with("preparing 1 in_flight 1 waiting 0"));
+        drop(prep);
+        assert!(read().ends_with("preparing 0 in_flight 1 waiting 0"));
+        drop(pass);
+        assert_ne!(read(), before);
+        assert_eq!(read(), read());
+        let prep = g.prepare().unwrap();
+        let gate = g.clone();
+        let waiter = tokio::spawn(async move {
+            let _prep = prep;
+            gate.enter_when(|| false).await
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !read().ends_with("preparing 1 in_flight 0 waiting 1") {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        waiter.abort();
+        assert!(waiter.await.is_err());
+        assert!(read().ends_with("preparing 0 in_flight 0 waiting 0"));
+        g.st.lock().unwrap().fence_hold = true;
+        assert!(matches!(g.prepare(), Err(Refused::Held(_))));
+        let mut s = g.st.lock().unwrap();
+        s.generation = u64::MAX;
+        s.transition();
+        s.transition();
+        assert_eq!(s.generation, 0);
+    }
 
     #[tokio::test]
     async fn passes_holds_and_refuses() {
