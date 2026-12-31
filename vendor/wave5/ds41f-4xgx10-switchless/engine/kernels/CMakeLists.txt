@@ -13,6 +13,10 @@ add_library(dsk_kernels STATIC
   prefill_mhc.cu
 )
 target_include_directories(dsk_kernels PUBLIC ${CMAKE_SOURCE_DIR})
+option(DSGB10_NATIVE_UNPACK8 "Interleave eight native expert weights per word in decode" OFF)
+if(DSGB10_NATIVE_UNPACK8)
+  set_property(SOURCE moe.cu APPEND PROPERTY COMPILE_DEFINITIONS DSGB10_NATIVE_UNPACK8=1)
+endif()
 
 add_executable(test_kernels tests/test_kernels.cu)
 target_link_libraries(test_kernels dsk_kernels)

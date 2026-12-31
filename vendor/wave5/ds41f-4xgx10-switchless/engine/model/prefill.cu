@@ -1033,7 +1033,17 @@ void Model::Impl::ffn_p(int L, int M) {
   const bool rep_moe_opt = rep_moe_env && fuses && !moe_fp4 && M <= 256;
   const int ag_s = p.ag_slices;
   p.ag_slices = 1;
-  const bool early_ag = (ag_s == 1) && (((dp_sh && had_fp4) || (!dp_sh && rep_moe_opt)) && ag_split);
+  // Native large encoder chunks: boundary_p has already produced yq/ys on st.
+  // Gather these while the router reads the separate BF16 y. The second event
+  // orders route indices/weights after top-k (including image bias overrides).
+  // Use the global shape, never n: all ranks must issue the same collectives.
+  static const bool native_ag = [] {
+    const char* e = std::getenv("DSGB10_PF_NATIVE_AG");
+    return e && e[0] == '1' && e[1] == 0;
+  }();
+  const bool native_overlap = native_ag && !p.moe_fp4 && !fuses && L < 20 && M >= 4096;
+  const bool early_ag = ag_s == 1 && ag_split &&
+                        (native_overlap || (dp_sh && had_fp4) || (!dp_sh && rep_moe_opt));
   const comm::AgSeg ag[4] = {
       moe_fp4 ? comm::AgSeg{p.yq4 + (size_t)r0 * (kDim / 2), p.yq4, (size_t)Q * (kDim / 2)}
               : comm::AgSeg{p.yq + (size_t)r0 * kDim, p.yq, (size_t)Q * kDim},

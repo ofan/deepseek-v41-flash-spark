@@ -14,6 +14,7 @@
 #include "common/check.h"
 #include "kernels/common.cuh"
 #include "kernels/dsk.h"
+#include "kernels/native_unpack.h"
 #include "kernels/w5b_fidelity.cuh"
 
 #include <algorithm>
@@ -341,7 +342,12 @@ __device__ __forceinline__ uint32_t moe_ldg32_sel_ef(uint32_t flags, uint32_t ma
 
 template <int BID>
 __device__ __forceinline__ void mma4_b(float c[4], uint2 a, uint32_t word, uint32_t sfa, uint32_t sfb) {
+#if defined(DSGB10_NATIVE_UNPACK8)
+  uint32_t b0, b1;
+  native_unpack::expand8(word, b0, b1);
+#else
   const uint32_t b0 = e2m1x4_expand(word & 0xFFFFu), b1 = e2m1x4_expand(word >> 16);
+#endif
   if constexpr (BID == 0) {
     asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},%10,{0,0},%11,{0,0};\n"
@@ -454,7 +460,12 @@ __device__ __forceinline__ void act_frag2(uint2 (&a)[2], uint2 (&a2)[2], uint32_
 }
 template <int BID>
 __device__ __forceinline__ void mma4h_b(float c[4], uint2 a, uint2 a2, uint32_t word, uint32_t sfa, uint32_t sfb) {
+#if defined(DSGB10_NATIVE_UNPACK8)
+  uint32_t b0, b1;
+  native_unpack::expand8(word, b0, b1);
+#else
   const uint32_t b0 = e2m1x4_expand(word & 0xFFFFu), b1 = e2m1x4_expand(word >> 16);
+#endif
   if constexpr (BID == 0) {
     asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},%10,{0,0},%11,{0,0};\n"
